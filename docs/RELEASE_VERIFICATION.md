@@ -2,6 +2,32 @@
 
 The native results below identify the builds tested. The fork integrates upstream's published `v0.8.2` tag in `0.8.2.post2`.
 
+## Native verification of the merged fork (2026-11-25)
+
+The package `0.8.2.post1` and bridge `2026.11.22.1` from fork commit
+`64c230a` passed on Altium Designer 21.4.1.30. The trial used a fresh
+Altium process, verified the running unit stamps and used disposable
+boards and libraries.
+
+- Separate pad expansions of 4 and 6 mil and via hole-edge relief of
+  7 mil per side persisted after reopening. An unsupported custom pad
+  shape was refused without changing the pad.
+- A comments-only change affected just the three selected components.
+  Repeating the request made no changes. Saved-file readback checked
+  all 447 component records and confirmed their designator states.
+- A STEP body moved by +100/+200 mil within 0.01 mil on all four bounds.
+  The layer and 50 mil model Z offset were verified after reopening.
+- A fresh footprint library reopened with matching pad geometry and
+  embedded STEP metadata. Altium refused a repeat export to the open
+  destination. The source and output hashes remained the same.
+- Screenshot capture produced a valid PNG of the scratch STEP board.
+  The bridge answered a subsequent ping.
+
+The original workspace, settings and bridge were restored and verified
+after the trial. The following sections record results for earlier builds.
+
+[Historical verification record](https://github.com/TerrenceHenry/eda-agent/commit/b50c30c807adff7352e934b05c8bc7b851d28792).
+
 ## Local filtered-label guard assessment (2026-11-08)
 
 This section supersedes the historical blanket AD21 refusal below. A filtered
@@ -4814,7 +4840,40 @@ Repeatable live acceptance on disposable documents:
    debugger stop, or polling restart may be needed. Restore editor focus and
    close the disposable documents at the end.
 
-Live results for this candidate are recorded below once performed.
+### Historical native acceptance (2026-10-03)
+
+[Upstream PR #38](https://github.com/salitronic/eda-agent/pull/38) records
+successful native acceptance of contribution commit
+`ee5a4550a4c80b385db49635c019e719f605d7f8` on Altium Designer
+21.4.1.30, with running script 2026.10.03.1. Tests used a disposable
+schematic and explicit scratch-project scope.
+
+- Power-object and net-label TextColor queries returned empty fields with
+  unreadable diagnostics, including at project scope, without stopping
+  polling or opening a modal.
+- Empty and numeric unsupported filters matched no objects; deletion with
+  TextColor= left the power object intact.
+- Single and mixed batch writes rejected unsupported TextColor before
+  changing Color or position. An independent valid batch item succeeded.
+- Invalid single creation was refused; mixed creation produced exactly
+  two valid objects and indexed failures for items 0 and 2.
+- Port and sheet-entry TextColor read back as 16711680 after save, close
+  and reopen; supported-property filters also passed.
+- Ping continued after rejection. Scratch documents and the scratch
+  project were closed, editor focus was restored, and 32 original
+  documents remained with no unsaved documents. Polling was then stopped
+  from the dashboard.
+
+Harness-entry round trips were not performed: no fixture was available
+and the generic object-type mapping did not expose that owner. The
+compiler job covered the owner guard. A separate cumulative batch-modify
+diagnostic issue was observed: a later valid item inherited a failure note
+although its write readback passed.
+
+The historical upstream CI run reported 5,631 passed, 104 skipped and one
+xfailed; its Free Pascal 3.2.2 job reported 70 passed without skips
+([CI run](https://github.com/salitronic/eda-agent/actions/runs/37137533231)).
+These results apply to the historical candidate, not the current release.
 
 ## Fresh-destination footprint export on Altium 21
 
@@ -4845,3 +4904,26 @@ this export call did not save it, not that a later save-all cannot do so.
 These checks compare native readback, not rendered 3D output or byte-for-byte
 STEP payload identity. Other Altium versions and unsaved source libraries need
 separate native coverage. Existing destinations are intentionally never replaced.
+
+### Additional historical native acceptance
+
+The [follow-up evidence on upstream PR #265](https://github.com/salitronic/eda-agent/pull/265#issuecomment-6726597316)
+records additional AD21.4.1.30 tests for contribution commit
+`683ee0d26083c3162620507bb6b74f15eefbd4af`, on disposable libraries:
+
+- Unsaved description and height changes in a named, disk-backed source
+  survived export and reopening (height 7.25 mm).
+- The embedded STEP solid rendered visibly after reopening the export.
+- The exported embedded STEP payload was byte-identical to the source:
+  15,415 bytes, matching SHA-256 and verified Altium checksum.
+
+These additional results qualify the earlier scope limits for that one
+fixture. The exact candidate export handler was temporarily hosted in the
+compatibility runtime, with Python tools from the candidate checkout.
+Rendering was checked through the native UI because the installed generic
+view-switch command returned NO_PCB for the library. The original handler
+was restored byte-for-byte, polling health was verified, and protected
+project/design files were unchanged.
+
+No full upstream runtime deployment, never-saved untitled source library,
+AD25/26 acceptance or fresh full-suite run was verified by this follow-up.
