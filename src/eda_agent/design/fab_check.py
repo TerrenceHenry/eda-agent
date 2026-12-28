@@ -46,11 +46,28 @@ def _rule_gap_mils(rule: dict[str, Any]) -> Optional[float]:
     gap = rule.get("gap_mm")
     if isinstance(gap, (int, float)) and gap > 0:
         return float(gap) * MILS_PER_MM
+    # pcb.get_design_rules reports the gap in mils. The descriptor can
+    # round it to a different value when the display units are metric.
+    gap = rule.get("gap_mils")
+    if isinstance(gap, (int, float)) and gap > 0:
+        return float(gap)
     m = _GAP.search(str(rule.get("descriptor", "")))
     if not m:
         return None
     value = float(m.group(1))
     return value * MILS_PER_MM if m.group(2).lower() == "mm" else value
+
+
+def _keepout_only(scope: str) -> bool:
+    """Recognise a positive keep-out test on the entire side of a rule.
+
+    A mixed, negated or unknown scope could still match copper. Never infer
+    the scope from a rule name or a substring of the descriptor.
+    """
+    text = scope.strip()
+    while text.startswith("(") and text.endswith(")"):
+        text = text[1:-1].strip()
+    return bool(re.fullmatch(r"IsKeepOut|OnLayer\s*\(\s*'Keep[- ]?Out ?Layer'\s*\)", text, re.I))
 
 
 def _smallest_rule(rules: Iterable[dict[str, Any]], kind: str) -> Optional[tuple[float, str]]:
@@ -60,6 +77,10 @@ def _smallest_rule(rules: Iterable[dict[str, Any]], kind: str) -> Optional[tuple
         if not isinstance(r, dict) or r.get("enabled") is False:
             continue
         if not str(r.get("descriptor", "")).lower().startswith(kind):
+            continue
+        # Copper-to-copper spacing requires both sides to be copper.
+        if kind == _RULES["min_gap"][0] and any(
+                _keepout_only(str(r.get(key, ""))) for key in ("scope_1", "scope_2")):
             continue
         gap = _rule_gap_mils(r)
         if gap is not None:
