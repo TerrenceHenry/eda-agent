@@ -115,3 +115,24 @@ def test_removing_exact_mask_exception_is_detected():
     broken = text.replace("If Ver = '21.4.1.30' Then Result := True;", "")
     with pytest.raises(AssertionError):
         check_capabilities(broken)
+
+
+@pytest.mark.parametrize("unit, routine, first_access", [
+    ("PCB.pas", "PCB_PlaceCustomPads", "StackBoard("),
+    ("Library.pas", "Lib_AddFootprintCustomPads", "UnitsProblem("),
+])
+def test_custom_pad_creation_checks_support_before_access(unit, routine, first_access):
+    body = functions(source(unit))[routine]
+    guard = re.search(r"If Not PadCustomShapeSupported\(0\) Then\s+Begin\s+"
+                      r"Result := BuildErrorResponse\(RequestId, 'UNSUPPORTED_VERSION',"
+                      r"[^;]+;\s+Exit;\s+End;", body)
+    assert guard and guard.end() < body.index(first_access)
+    assert body.index(first_access) < body.index("AddPCBObject(Pad)") < body.index("LinkCustomShape")
+
+
+def test_electrode_checks_both_capabilities_before_creating_a_footprint():
+    body = functions(source("Library.pas"))["Lib_CreateFootprint"]
+    before = body[:body.index("Name := ExtractJsonValue")]
+    assert "ExtractJsonValue(Params, 'electrode')" in before
+    assert "(Not PadCustomShapeSupported(0)) Or (Not PadPasteFlagSupported(0))" in before
+    assert re.search(r"BuildErrorResponse\(RequestId, 'UNSUPPORTED_VERSION',[^;]+;\s+Exit;", before)

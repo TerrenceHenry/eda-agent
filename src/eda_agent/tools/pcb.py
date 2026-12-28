@@ -9227,6 +9227,7 @@ def register_pcb_tools(mcp):
         """Place free pads on a board whose copper is an outline (Altium's
         custom pad shape), in ONE call and one Altium edit. The same pads
         lib_add_footprint_pads makes with shape "custom", on a board.
+        Requires Altium Designer 22.8 or later.
 
         Args:
             pads: List of dicts, each with:

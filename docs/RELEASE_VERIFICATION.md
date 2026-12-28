@@ -1,4 +1,4 @@
-# Release verification: 2026.12.28.1
+# Release verification: 2026.12.28.2
 
 For previous native fork results see [AD21 verification history](AD21_VERIFICATION.md).
 
@@ -455,8 +455,8 @@ objects you can delete afterwards.
 app_ping
 ```
 
-Expect `altium_script_version` = `2026.12.28.1`, `version_match` =
-`true`, and `mcp_server_version` = `0.8.9.post1`.
+Expect `altium_script_version` = `2026.12.28.2`, `version_match` =
+`true`, and `mcp_server_version` = `0.8.9.post2`.
 
 Those are two different versions and they fail differently.
 `altium_script_version` is the Pascal that Altium compiled;

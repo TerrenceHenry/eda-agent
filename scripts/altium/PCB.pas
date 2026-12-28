@@ -12076,6 +12076,12 @@ Var
     HasCustom : Boolean;
     HoleSize : Double;
 Begin
+    If Not PadCustomShapeSupported(0) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
+            'Custom pad creation requires Altium Designer 22.8 or later. No pads were added.');
+        Exit;
+    End;
     Board := StackBoard(Params, RequestId, BoardRefusal);
     If Board = Nil Then
     Begin
