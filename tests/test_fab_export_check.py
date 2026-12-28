@@ -36,6 +36,36 @@ def test_a_board_inside_the_limits_passes_with_each_figure_quoted():
     assert _row(out, "min_gap")["measured"].endswith("(Clearance)"), "disabled rule ignored"
 
 
+@pytest.mark.parametrize("key, scope", [
+    ("scope_1", "(OnLayer('Keep-Out Layer'))"),
+    ("scope_2", " (( onlayer( 'KeepOutLayer' ) )) "),
+    ("scope_1", "IsKeepOut"),
+])
+def test_keepout_clearance_is_not_a_copper_gap(key, scope):
+    keepout = {"name": "Boundary", "scope_1": "All", "scope_2": "All",
+               "descriptor": "Clearance Constraint (Gap=0.01mm)", key: scope}
+    out = check_board(_STATS, [keepout, *_RULES], "JLCPCB")
+    assert out["ok"], out
+    assert _row(out, "min_gap")["board_mils"] == 6.0
+    assert _row(out, "min_gap")["measured"].endswith("(Clearance)")
+    only = check_board(_STATS, [keepout], "JLCPCB")
+    assert _row(only, "min_gap")["ok"] is None
+
+
+@pytest.mark.parametrize("scope", [
+    "", "All", "Not IsKeepOut", "Not OnLayer('Keep-Out Layer')",
+    "(OnLayer('Keep-Out Layer')) Or (IsPad)", "IsKeepOut Or IsTrack",
+    "InNet('Keep-Out Layer')", "OnLayer('Top Layer')",
+])
+def test_name_or_partial_keepout_match_cannot_exempt_a_copper_rule(scope):
+    tight = {"name": "Clearance_KeepOut", "scope_1": scope, "scope_2": "All",
+             "descriptor": "Clearance Constraint (Gap=0.01mm)"}
+    out = check_board(_STATS, [*_RULES, tight], "JLCPCB")
+    assert not out["ok"]
+    assert _row(out, "min_gap")["ok"] is False
+    assert "Clearance_KeepOut" in out["reason"]
+
+
 def test_a_track_below_the_fab_floor_is_refused_and_named():
     out = check_board({**_STATS, "min_track_width_mils": 3.0}, _RULES, "OSH Park")
     assert not out["ok"] and "narrowest track" in out["reason"]
@@ -94,7 +124,7 @@ def test_nothing_reads_the_outjob_or_project_file_itself():
     assert "open(" not in src and "configparser" not in src and "read_text" not in src
 
 
-def _tools(monkeypatch, stats, checks_off=""):
+def _tools(monkeypatch, stats, checks_off="", rules=_RULES):
     from eda_agent import preferences
     from eda_agent.tools import project as proj
 
@@ -106,7 +136,7 @@ def _tools(monkeypatch, stats, checks_off=""):
             if command == "pcb.get_fab_stats":
                 return stats
             if command == "pcb.get_design_rules":
-                return {"rules": _RULES, "board_path": "Board.PcbDoc"}
+                return {"rules": rules, "board_path": "Board.PcbDoc"}
             if command == "project.get_outjob_containers":
                 return {"outjob_path": (params or {}).get("outjob_path", ""),
                         "containers": _CONTAINERS}
@@ -162,6 +192,25 @@ def test_a_board_inside_the_fab_runs_and_carries_the_check(monkeypatch, project)
     out = asyncio.run(tools["proj_run_outjob"]("Fabrication", outjob_path=str(project),
                                                fab="JLCPCB"))
     assert out["fab_check"]["ok"] and out["fab_check"]["fab_outputs"] == ["Gerber", "NC Drill"]
+    assert any(c == "project.run_outjob" for c, _ in sent)
+
+
+def test_gerber_check_still_blocks_a_tight_pad_rule_with_keepouts(monkeypatch, project):
+    rules = [
+        {"name": "Boundary", "scope_1": "(OnLayer('Keep-Out Layer'))",
+         "scope_2": "All", "descriptor": "Clearance Constraint (Gap=0.01mm)"},
+        {"name": "Pads", "scope_1": "IsPad", "scope_2": "All",
+         "descriptor": "Clearance Constraint (Gap=2mil)"},
+    ]
+    tools, sent, _ = _tools(monkeypatch, _STATS, rules=_RULES + rules)
+    run = tools["proj_run_outjob"]
+    refused = asyncio.run(run("Fabrication", outjob_path=project, fab="JLCPCB"))
+    assert not refused["success"] and "Pads" in refused["reason"]
+    assert not any(c == "project.run_outjob" for c, _ in sent)
+    rules[1].update(descriptor="Clearance Constraint (Gap=0.124mm)", gap_mils=4.9)
+    allowed = asyncio.run(run("Fabrication", outjob_path=project, fab="JLCPCB"))
+    assert allowed["fab_check"]["ok"]
+    assert _row(allowed["fab_check"], "min_gap")["board_mils"] == 4.9
     assert any(c == "project.run_outjob" for c, _ in sent)
 
 
