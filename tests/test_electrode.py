@@ -102,6 +102,7 @@ def test_a_comb_is_made_as_two_custom_pads_with_paste_off(tool):
     out = run(name="IDE", pattern="interdigitated", units="mm")
     commands = [c for c, _ in rec.sent]
     assert commands[:2] == ["library.create_footprint", "library.add_footprint_custom_pads"]
+    assert rec.sent[0][1]["electrode"] == "true"
     assert commands.count("library.set_pad_properties") == 2
     assert all(p["paste_top_enabled"] == "false" for c, p in rec.sent
                if c == "library.set_pad_properties")

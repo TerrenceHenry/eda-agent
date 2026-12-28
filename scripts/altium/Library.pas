@@ -1507,6 +1507,23 @@ Begin
     Hidden := (Result <> Nil);
 End;
 
+{ The pad paste on/off flag (IsTopPasteEnabled) is measured on Altium       }
+{ Designer 26 and on 25.8.1.18 (read and written, issue #105). On AD 23.2  }
+{ it is an undeclared identifier, which a Try does not catch: the script    }
+{ halts in the debugger. Gate on the major version, the way via templates  }
+{ are gated in PCB.pas; 24 is not measured, so it stays out.               }
+Function PadPasteFlagSupported(Dummy : Integer) : Boolean;
+Var
+    Ver : String;
+    Major : Integer;
+Begin
+    Ver := '';
+    Try Ver := Client.GetProductVersion; Except Ver := ''; End;
+    Major := 0;
+    If Pos('.', Ver) > 1 Then Major := StrToIntDef(Copy(Ver, 1, Pos('.', Ver) - 1), 0);
+    Result := Major >= 25;
+End;
+
 { A name the library already has is refused, as rename and copy refuse it   }
 { (NAME_EXISTS): Altium registers the second footprint without complaint,   }
 { and every later lookup by name then reaches the FIRST, so writes meant for }
@@ -1520,6 +1537,14 @@ Var
     Iter : IPCB_LibraryIterator;
     Clash, Hidden : Boolean;
 Begin
+    { The electrode tool needs both features after creating the footprint. }
+    If LowerCase(ExtractJsonValue(Params, 'electrode')) = 'true' Then
+        If (Not PadCustomShapeSupported(0)) Or (Not PadPasteFlagSupported(0)) Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
+                'Electrodes need custom pads and paste control on Altium Designer 25 or later. No footprint was created.');
+            Exit;
+        End;
     Name := ExtractJsonValue(Params, 'name');
     Description := ExtractJsonValue(Params, 'description');
     If Trim(Name) = '' Then
@@ -2482,23 +2507,6 @@ Begin
     Result := BuildSuccessResponse(RequestId,
         '{"layers":[' + OutJson + '],"footprints":' + IntToStr(Footprints)
         + ',"objects":' + IntToStr(Objects) + '}');
-End;
-
-{ The pad paste on/off flag (IsTopPasteEnabled) is measured on Altium       }
-{ Designer 26 and on 25.8.1.18 (read and written, issue #105). On AD 23.2  }
-{ it is an undeclared identifier, which a Try does not catch: the script    }
-{ halts in the debugger. Gate on the major version, the way via templates  }
-{ are gated in PCB.pas; 24 is not measured, so it stays out.               }
-Function PadPasteFlagSupported(Dummy : Integer) : Boolean;
-Var
-    Ver : String;
-    Major : Integer;
-Begin
-    Ver := '';
-    Try Ver := Client.GetProductVersion; Except Ver := ''; End;
-    Major := 0;
-    If Pos('.', Ver) > 1 Then Major := StrToIntDef(Copy(Ver, 1, Pos('.', Ver) - 1), 0);
-    Result := Major >= 25;
 End;
 
 { A pad's top paste opening flag, as JSON: true, false, or null when the     }
@@ -4528,6 +4536,12 @@ Var
     HasCustom : Boolean;
     HoleSize : Double;
 Begin
+    If Not PadCustomShapeSupported(0) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
+            'Custom pad creation requires Altium Designer 22.8 or later. No pads were added.');
+        Exit;
+    End;
     UnitsStr := ExtractJsonValue(Params, 'units');
     If UnitsProblem(UnitsStr) <> '' Then
     Begin

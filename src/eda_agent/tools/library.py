@@ -3372,7 +3372,7 @@ def register_library_tools(mcp):
     ) -> dict[str, Any]:
         """Make a sensor electrode footprint in the active PcbLib: each
         electrode is ONE custom-shaped pad, so it carries a net and DRC
-        sees it as a pad. Paste is turned off on every pad.
+        sees it as a pad. Paste is turned off on every pad. Requires Altium Designer 25 or later.
 
         Patterns (lengths in ``units``, default the session's; any left out
         take the pattern's default, given here in mm):
@@ -3442,7 +3442,7 @@ def register_library_tools(mcp):
             return {"ok": False, "reason": "; ".join(problems)}
         bridge = get_bridge()
         made = await bridge.send_command_async(
-            "library.create_footprint", {"name": name.strip(),
+            "library.create_footprint", {"name": name.strip(), "electrode": "true",
                                          "description": description or
                                          f"{geom['pattern']} electrode"})
         if not (isinstance(made, dict) and made.get("success")):
@@ -4655,7 +4655,7 @@ def register_library_tools(mcp):
                 - shape: round, rectangular (default), octagonal or
                   roundrect; oval is round with unequal sizes. Another
                   word refuses the whole call, no pad added.
-                  "custom": a pad whose copper is ``outline`` (SMD, or
+                  "custom" (AD22.8+): a pad whose copper is ``outline`` (SMD, or
                   thru-hole with hole_size, the hole inside the copper),
                   points as in lib_add_footprint_regions ([x, y] or
                   [x, y, sweep] for an arc edge); x, y is the pad's
