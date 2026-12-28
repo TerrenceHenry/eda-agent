@@ -155,9 +155,44 @@ def _part_problems(template: Any) -> list[str]:
     return problems
 
 
+async def _missing_footprints(bridge, lib: str, parts: list[dict]) -> list[str]:
+    """One line per symbol of the library in front that lacks a footprint
+    model its parts name. The placement can only choose among the symbol's
+    own models, and it finds out after every part is on the sheet: a
+    template of 72 parts was placed whole and then refused for two of
+    them. Read here, the template fails before anything is placed. A
+    symbol whose models cannot be read is left to the placement's check."""
+    asked: dict[str, dict[str, list[str]]] = {}
+    for p in parts:
+        want = str(p.get("footprint", "") or "").strip()
+        if want and str(p.get("library_path", "")).strip() == lib:
+            asked.setdefault(str(p["lib_reference"]).strip(), {}).setdefault(
+                want, []).append(str(p.get("designator", "")))
+    out = []
+    for ref, wanted in asked.items():
+        details = await _send(bridge, "library.get_component_details",
+                              {"component_name": ref})
+        models = details.get("models")
+        if not isinstance(models, list):
+            continue
+        has = [str(m.get("model_name", "")).strip() for m in models
+               if isinstance(m, dict) and str(m.get("model_type", "")).upper() == "PCBLIB"]
+        known = {name.upper() for name in has}
+        for want, refs in wanted.items():
+            if want.upper() not in known:
+                out.append(
+                    f"{', '.join(refs)}: symbol {ref} has no footprint model {want!r} "
+                    f"(it has: {', '.join(has) or 'none'}); nothing was placed. Link "
+                    "it to the symbol (lib_link_footprint, replace false) or name "
+                    "a model it has")
+    return out
+
+
 async def _symbol_pins(bridge, parts: list[dict]) -> tuple[dict, list[str]]:
     """Each part's pins on the sheet, read from its library symbol: each
-    library is brought forward once and all its symbols read together."""
+    library is brought forward once and all its symbols read together.
+    While a library is in front, the footprint each part names is looked
+    for among its symbol's models (_missing_footprints)."""
     from .library import read_pin_lists
 
     cache: dict[tuple[str, str], list[dict]] = {}
@@ -189,6 +224,7 @@ async def _symbol_pins(bridge, parts: list[dict]) -> tuple[dict, list[str]]:
                                 + f": {reply}")
                 pins = []
             cache[(lib, ref)] = pins
+        problems.extend(await _missing_footprints(bridge, lib, parts))
     out: dict[str, list] = {}
     for p in parts:
         key = (str(p.get("library_path", "")).strip(), str(p["lib_reference"]).strip())
@@ -231,6 +267,30 @@ def _render(d: st.Drawing, png_path: str, title: str) -> dict[str, Any]:
         return {"preview_error": "matplotlib is not installed (pip install eda-agent[render])"}
     except Exception as exc:  # a failed picture must not hide the report
         return {"preview_error": f"{type(exc).__name__}: {exc}"}
+
+
+def _footprint_errors(issues: Any, parts: list[dict]) -> list[str]:
+    """One line per part whose template footprint was not chosen, from the
+    placement's ``footprint_issues``: the name asked for, the model the
+    part stayed on, and the models its symbol has."""
+    asked = {str(p.get("designator", "")): str(p.get("footprint", "") or "")
+             for p in parts}
+    out = []
+    for issue in issues if isinstance(issues, list) else []:
+        if not isinstance(issue, dict):
+            continue
+        ref = str(issue.get("designator", ""))
+        kept = str(issue.get("kept", "")) or "no model"
+        want = asked.get(ref, "")
+        if issue.get("issue") == "FOOTPRINT_NOT_ON_SYMBOL":
+            out.append(f"{ref}: its symbol has no footprint model {want!r} "
+                       f"(it has: {issue.get('models') or 'none'}); the part "
+                       f"stayed on {kept}")
+        else:
+            out.append(f"{ref}: footprint {want!r} did not become the current "
+                       f"model ({issue.get('issue', 'unknown')}); the part "
+                       f"stayed on {kept}")
+    return out
 
 
 def register_sch_template_tools(mcp):
@@ -332,6 +392,7 @@ def register_sch_template_tools(mcp):
         plan_json: str = "",
         sheet: str = "",
         template_path: str = "",
+        reopen: bool = True,
     ) -> dict[str, Any]:
         """Draw a schematic sheet from a hand template: THE way to draw
         or redraw a block. Same template as sch_preview_template; run that
@@ -343,12 +404,19 @@ def register_sch_template_tools(mcp):
         part already on the sheet), and only then are the wires, power
         ports, net labels and values (the Comment) drawn. Any error stops
         it before the first wire. A designator already on the sheet is
-        refused: redraw on a fresh sheet rather than patching. Does not
-        save.
+        refused: redraw on a fresh sheet rather than patching.
+
+        Saves the sheet when the draw succeeded, then closes it and opens
+        it again: a sheet drawn over an earlier one otherwise compiles
+        with its old parts. ``reopen=False`` draws and writes nothing.
+        With the dashboard's Saving switch off the save is refused and
+        the sheet stays open as drawn. ``reopened`` in the reply says
+        which.
 
         A multi-part symbol is placed one part per entry (``"part"``), each
         set to its part and read back; a part the symbol does not have
-        stops the call before any wire.
+        stops the call before any wire, and so does a ``footprint`` that
+        is not one of the symbol's models.
 
         Args:
             template: parts, wires, ports, labels and optional nets.
@@ -361,11 +429,13 @@ def register_sch_template_tools(mcp):
             sheet: the plan sheet this template draws.
             template_path: a JSON file holding the template, instead of
                 passing it inline.
+            reopen: False leaves the sheet unsaved and open as drawn.
 
         Returns:
             The same report as sch_preview_template, plus ``placed``,
-            ``wires``, ``ports``, ``labels``, ``values`` counts and
-            ``stage`` (where it stopped, or "done").
+            ``wires``, ``ports``, ``labels``, ``values`` counts,
+            ``stage`` (where it stopped, or "done") and ``reopened``
+            (``done``, ``saved``, and a ``reason`` when it was not).
         """
         template, problem = _load_template(template, template_path)
         if problem or not document_path:
@@ -417,8 +487,14 @@ def register_sch_template_tools(mcp):
             # another part, and a part left to chance lands wrong.
             fields.append(f"part_id={st.part_number(p)}")
             ops.append(";".join(fields))
-        placed = await _send(bridge, "generic.place_sch_components_from_library",
-                             {"placements": "~~".join(ops)})
+        if ops:
+            placed = await _send(bridge, "generic.place_sch_components_from_library",
+                                 {"placements": "~~".join(ops)})
+        else:
+            # A sheet with no part of its own, such as the root of a
+            # hierarchy that holds only sheet symbols, has nothing to place.
+            # The bridge refuses an empty placements list, so ask it for none.
+            placed = {"placed": 0}
         if _failed(placed):
             return {"ok": False, "stage": "placement", "errors": [placed.get("error")]}
         if placed.get("failed"):
@@ -426,6 +502,16 @@ def register_sch_template_tools(mcp):
             return {"ok": False, "stage": "placement", "placed": placed, "errors": [
                 f"not every part was placed ({placed.get('failed_refdes', '')}); "
                 "nothing was wired. Check the parts on the sheet."]}
+        unchosen = _footprint_errors(placed.get("footprint_issues"), parts)
+        if unchosen:
+            # The placement keeps such a part on its library's model and
+            # says so beside placed: N. A draw that went on answered ok
+            # and saved a sheet whose part carried another footprint.
+            return {"ok": False, "stage": "placement", "placed": placed,
+                    "errors": unchosen + [
+                        "nothing was wired or saved. Give the symbol that model "
+                        "(lib_link_footprint) or name one it has, then draw "
+                        "again on a fresh sheet."]}
         # Every mirror in one request (one edit), each part's reply its own.
         to_mirror = [str(p["designator"]) for p in parts if p.get("mirror")]
         if to_mirror:
@@ -444,6 +530,11 @@ def register_sch_template_tools(mcp):
 
         after = await _send(bridge, "generic.get_sch_doc_pins", {"sheet_path": document_path})
         real = st.pins_from_sheet((after or {}).get("pins", []))
+        # A symbol without pins shows none on the sheet either; it was
+        # placed above, and stays known as a part with nothing to wire.
+        for ref, plist in predicted.items():
+            if not plist:
+                real.setdefault(ref, [])
         moved = []
         for ref, plist in predicted.items():
             got = {(q.number, q.x, q.y) for q in real.get(ref, [])}
@@ -516,6 +607,7 @@ def register_sch_template_tools(mcp):
             # compiled with its old parts and wires, so ERC reported
             # duplicate designators that were not on it, until the sheet
             # was closed and opened again.
-            from .generic import _reopen_sheet
-            out["reopened"] = await _reopen_sheet(bridge)
+            from .generic import _NOT_REOPENED, _reopen_sheet
+            out["reopened"] = (await _reopen_sheet(bridge) if reopen
+                               else dict(_NOT_REOPENED))
         return out

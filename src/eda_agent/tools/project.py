@@ -3,17 +3,84 @@
 """Project management tools for Altium Designer MCP Server."""
 
 import re
+from pathlib import PureWindowsPath
 from typing import Any, Optional
 from ..bridge import get_bridge
 from ..units import MM_PER_MIL
 from .option_hints import project_option_collision
 from .datasheet_hints import tag_response
 from .bulk_hints import BulkHintTracker
+from ..export.csv_text import csv_row, text_cell
 from ..export.variant_bom import apply_variant, find_variant
 from ..ui import change_order
 from .answering import send_answering
 from .bulk import bulk_items_by
 from ..prjpcb import removals_together
+
+
+_DBLIB_LINK_COLUMNS = frozenset({
+    "library ref", "library path",
+    "footprint ref", "footprint path",
+    "footprint ref 1", "footprint path 1",
+    "footprint ref 2", "footprint path 2",
+    "footprint ref 3", "footprint path 3",
+    "sim model name", "sim file", "sim kind", "sim subkind",
+    "sim netlist", "sim spice prefix", "sim port map", "sim parameters",
+    "comment",
+})
+
+
+def _dblib_variation_params(
+    row: dict[str, Any],
+    table: str,
+    key: str,
+    footprint: str,
+) -> list[str]:
+    """Build 'Name=Value' parameter pairs for a DbLib alternate variation."""
+    pairs: dict[str, str] = {}
+    fields = row.get("fields")
+    if isinstance(fields, dict):
+        for col, val in fields.items():
+            name = str(col).strip()
+            if not name or name.lower() in _DBLIB_LINK_COLUMNS:
+                continue
+            if "=" in name or "~~" in name:
+                continue
+            text = "" if val is None else str(val)
+            if "~~" in text:
+                continue
+            pairs[name] = text
+    if table and "~~" not in table:
+        pairs["Database Table Name"] = table
+    if key and "~~" not in key:
+        pairs["Library Reference"] = key
+    if footprint and "~~" not in footprint:
+        pairs["Footprint"] = footprint
+    return [f"{k}={v}" for k, v in pairs.items()]
+
+
+async def _dblib_full_path(bridge: Any, name: str,
+                           project_path: Optional[str]) -> str:
+    """The full path of a .DbLib named by its file name: a document of
+    the project first, then an available or installed library, the order
+    Proj_SetComponentVariation resolves it in. Empty when none is named
+    so."""
+    want = PureWindowsPath(name).name.lower()
+    params = {"project_path": project_path} if project_path else {}
+    docs = await bridge.send_command_async("project.get_documents", params)
+    if isinstance(docs, dict):
+        docs = docs.get("result", docs)
+    for doc in docs if isinstance(docs, list) else []:
+        path = str((doc or {}).get("file_path") or "")
+        if path and PureWindowsPath(path).name.lower() == want:
+            return path
+    libs = await bridge.send_command_async(
+        "library.get_installed_libraries", {"with_counts": "false"})
+    for lib in _rows(libs, "libraries"):
+        path = str((lib or {}).get("library_path") or "")
+        if path and PureWindowsPath(path).name.lower() == want:
+            return path
+    return ""
 
 
 def _rows(result: Any, key: str) -> list:
@@ -44,6 +111,18 @@ async def _pair_names(bridge) -> set:
         return set()
     return {str(p.get("name")) for p in _rows(pairs, "pairs")
             if isinstance(p, dict) and p.get("name")}
+
+
+async def _net_class_names(bridge) -> Optional[set]:
+    """The board's own net classes by name, Altium's built-in ones (super
+    classes such as All Nets) left out; None when they could not be read."""
+    try:
+        reply = await bridge.send_command_async(
+            "pcb.get_net_classes", {"members": "false"}, timeout=30.0)
+    except Exception:                           # noqa: BLE001 - no board yet
+        return None
+    return {str(c.get("name")) for c in _rows(reply, "net_classes")
+            if isinstance(c, dict) and c.get("name") and not c.get("super_class")}
 
 
 def _record_change_order(result, driven) -> list[str]:
@@ -126,6 +205,81 @@ def _harness_member_of(sig: str, other: dict) -> bool:
     return any(k.startswith(sig + ".") for k in other)
 
 
+def _place_key(path: str, x: Any, y: Any) -> Optional[tuple]:
+    """A sheet entry's place: its sheet's file name and x / y in mils."""
+    try:
+        return (PureWindowsPath(str(path)).name.lower(),
+                round(float(x), 1), round(float(y), 1))
+    except (TypeError, ValueError):
+        return None
+
+
+def _own_names(placed: list, field: str) -> dict:
+    """Schematic objects read with obj_query (``_doc``, ``field``,
+    Location.X, Location.Y) by place."""
+    names = {}
+    for row in placed:
+        if isinstance(row, dict) and row.get(field):
+            key = _place_key(row.get("_doc", ""), row.get("Location.X"), row.get("Location.Y"))
+            if key:
+                names[key] = str(row[field])
+    return names
+
+
+def name_entries(sheets: list, placed: list) -> int:
+    """Give each compiled sheet entry its own name from the sheet.
+
+    A compiled entry carries no name of its own: Altium hands it the
+    name of the net at it, so an entry SYS wired to V_SYS read as V_SYS
+    and was matched against the child's ports by that. ``placed`` are
+    the schematic entries (``_doc``, Name, Location.X, Location.Y); an
+    entry at the same place on the same sheet takes that Name, and its
+    ``net`` keeps the net's. Returns how many entries were named.
+    """
+    names = _own_names(placed, "Name")
+    named = 0
+    for sheet in sheets:
+        if not isinstance(sheet, dict):
+            continue
+        for sym in sheet.get("sheet_symbols") or []:
+            for entry in (sym.get("entries") or []) if isinstance(sym, dict) else []:
+                key = _place_key(sheet.get("file", ""), entry.get("x"), entry.get("y"))
+                own = names.get(key) if key else None
+                if own:
+                    entry["name"] = own
+                    named += 1
+    return named
+
+
+# The net items whose compiled text is the net's name rather than the
+# object's own: the schematic type and the member holding its text.
+OWN_TEXT = {"power_objects": ("ePowerObject", "Text"),
+            "sheet_entries": ("eSheetEntry", "Name")}
+
+
+def own_texts(nets: list, key: str, placed: list) -> int:
+    """Put each net item's own text from the sheet in its ``text``.
+
+    The compiled power object and sheet entry carry the net's name, so
+    a +3V3_AON power port on a net a 3V3_UF label names read 3V3_UF, and
+    a port that disagrees with its net could not be seen. An item at the
+    same place on the same sheet as one of ``placed`` takes its text;
+    the net's name stays in the net's ``net``. Returns how many changed.
+    """
+    names = _own_names(placed, OWN_TEXT[key][1])
+    changed = 0
+    for net in nets:
+        for item in (net.get(key) or []) if isinstance(net, dict) else []:
+            if not isinstance(item, dict):
+                continue
+            place = _place_key(item.get("sheet", ""), item.get("x"), item.get("y"))
+            own = names.get(place) if place else None
+            if own is not None and own != item.get("text"):
+                item["text"] = own
+                changed += 1
+    return changed
+
+
 def hierarchy_problems(sheets: list, top: str = "") -> list[dict]:
     """What does not join up in a compiled hierarchy: dangling symbols,
     entries and ports without a partner, opposite directions, orphans."""
@@ -164,7 +318,25 @@ def hierarchy_problems(sheets: list, top: str = "") -> list[dict]:
     return problems
 
 
-async def _after_sync(bridge, pairs_before: set, failed: list[str] = ()) -> dict:
+#: The most pads the after-sync check asks for: every pad of any board.
+_EVERY_PAD = 1_000_000
+
+#: What a pad read returned at before it could say it was cut short.
+_OLD_PAD_CAP = 500
+
+
+def _pads_cut_short(reply: Any) -> bool:
+    """Whether a pcb.get_pad_properties reply left pads out: it says so, or
+    it comes from a script that stopped at 500 without a word."""
+    if not isinstance(reply, dict):
+        return False
+    if "truncated" in reply:
+        return bool(reply["truncated"])
+    return len(reply.get("pads") or []) >= _OLD_PAD_CAP
+
+
+async def _after_sync(bridge, pairs_before: set, failed: list[str] = (),
+                      classes_before: Optional[set] = None) -> dict:
     """What a schematic-to-board sync left undone, read from both sides."""
     bom = await bridge.send_command_async("project.get_bom", {"limit": "100000"})
     board = await bridge.send_command_async("pcb.get_components", {})
@@ -186,14 +358,33 @@ async def _after_sync(bridge, pairs_before: set, failed: list[str] = ()) -> dict
     out: dict[str, Any] = {"footprint_mismatch": mismatch,
                            "missing_on_board": missing,
                            "diff_pairs_removed": removed}
+    classes_removed: list[str] = []
+    if classes_before is not None:
+        classes_after = await _net_class_names(bridge)
+        if classes_after is not None:
+            classes_removed = sorted(classes_before - classes_after)
+            out["net_classes_removed"] = classes_removed
     problems = []
     on_both = sorted(d for d in sch if d in pcb)
     if on_both:
         from ..core.eco_verify import verify_eco
         pins = await bridge.send_command_async(
             "project.get_connectivity_batch", {"designators": "~~".join(on_both)})
-        pads = await bridge.send_command_async("pcb.get_pad_properties", {})
+        pads = await bridge.send_command_async(
+            "pcb.get_pad_properties",
+            {"limit": str(_EVERY_PAD), "nets_only": "true"})
         nets = verify_eco(_rows(pins, "components"), _rows(pads, "pads"))
+        if _pads_cut_short(pads):
+            # Not every pad was read, so a pin whose pad was not among them
+            # is not a pin without a pad: the list would name pads that exist.
+            nets["pads_truncated"] = True
+            nets["complete"] = False
+            for key in ("pins_without_pad", "pins_without_pad_count",
+                        "pins_without_pad_truncated"):
+                nets.pop(key, None)
+            nets["note"] = ("the board's pads were not all read (pads_checked of "
+                            "them), so pins_without_pad is left out; unbound and "
+                            "mismatched cover only the pads read")
         out["pad_nets"] = nets
         if nets["unbound_count"] or nets["mismatched_count"]:
             problems.append(
@@ -219,6 +410,12 @@ async def _after_sync(bridge, pairs_before: set, failed: list[str] = ()) -> dict
         problems.append(f"the sync removed {len(removed)} board-only "
                         f"differential pair(s); define them in the schematic "
                         f"(DifferentialPair directive) to keep them")
+    if classes_removed:
+        problems.append(f"the sync removed {len(classes_removed)} board-only net "
+                        f"class(es) (net_classes_removed); rules that name them "
+                        f"now match nothing. Define them in the schematic (a "
+                        f"Net Class directive) or have the project's comparator "
+                        f"ignore extra net classes to keep them")
     if problems:
         out["warning"] = "; ".join(problems)
     return out
@@ -391,7 +588,9 @@ def register_project_tools(mcp):
 
         Altium closes the FOCUSED project, so this focuses the named one
         first and refuses if it cannot; if any other project closes, it
-        stops and reports it as ``closed_instead``. Without saving, it
+        stops and reports it as ``closed_instead``. Altium closes the boards
+        of a multi-board project with it, and the multi-board project that
+        lists a board with that board: those are ``closed_with``, expected. Without saving, it
         clears each member's modified flag so no save prompt appears; if
         one appears anyway it answers "Save None" then "OK", but only
         when every listed document belongs to this project. A prompt
@@ -408,7 +607,7 @@ def register_project_tools(mcp):
 
         Returns:
             ``success``, ``closed`` (checked by looking again),
-            ``project_path``; ``prompts_answered`` and ``discarded`` when a
+            ``project_path``, ``closed_with``; ``prompts_answered`` and ``discarded`` when a
             prompt was answered, ``prompt`` and ``reason`` when one was
             left; otherwise ``discarded`` (members closed unsaved, not
             proof of edits) and ``attempts``.
@@ -692,11 +891,15 @@ def register_project_tools(mcp):
         """Add an existing document to a project.
 
         Args:
-            document_path: Full path to the document to add
+            document_path: Full absolute path to the document to add. An
+                empty or relative path is refused before anything changes.
             project_path: Optional project path. If None, uses active project.
 
         Returns:
-            Dictionary confirming the operation
+            added (true when the project now lists the file), already_listed
+            (true when it listed it before: nothing added), project_saved.
+            NOT_ADDED when the project does not list the file afterwards;
+            the project is then not saved.
         """
         bridge = get_bridge()
         params = {"document_path": document_path}
@@ -723,6 +926,15 @@ def register_project_tools(mcp):
         Altium saves the project back onto no file, which writes only its
         documents. No dialog. A list of items rewrites the file once.
 
+        An entry whose file is missing closes the project. Altium holds
+        no document for it that a call can remove and writes it back on
+        every save. With project_path given and nothing unsaved in the
+        project, an empty file is put at the path, the project closed
+        and opened so the entry loads, the document removed and the
+        empty file deleted (``missing_file``, ``project_reopened``). The
+        project's document windows close, also when the path proves not
+        to be listed.
+
         Args:
             document_path: Full path to the document to remove
             project_path: Optional project path. If None, uses active project.
@@ -744,11 +956,39 @@ def register_project_tools(mcp):
             params["project_path"] = project_path
         if not save_project:
             params["save_project"] = "false"
-        result = await bridge.send_command_async("project.remove_document", params)
-        if save_project:
-            from ..prjpcb import finish_removal
-            result = await finish_removal(bridge, result)
-        return result
+        from ..prjpcb_missing import (drop_placeholder, mark,
+                                      may_be_missing_entry,
+                                      reopen_with_placeholder)
+        placeholder = None
+        try:
+            try:
+                result = await bridge.send_command_async(
+                    "project.remove_document", params)
+            except Exception:                             # noqa: BLE001
+                if not may_be_missing_entry(project_path, document_path):
+                    raise
+                if not save_project:
+                    return {"success": False, "removed": False,
+                            "missing_file": True, "document_path": document_path,
+                            "reason": "an entry whose file is missing is "
+                                      "removed by closing and opening the "
+                                      "project and saving it, which "
+                                      "save_project=False rules out"}
+                step = await reopen_with_placeholder(
+                    bridge, project_path, document_path)
+                if not step["ready"]:
+                    if step["refusal"] is None:
+                        raise
+                    return step["refusal"]
+                placeholder = step["placeholder"]
+                result = mark(await bridge.send_command_async(
+                    "project.remove_document", params))
+            if save_project:
+                from ..prjpcb import finish_removal
+                result = await finish_removal(bridge, result)
+            return result
+        finally:
+            drop_placeholder(placeholder)
 
     @mcp.tool()
     async def proj_rename_document(
@@ -899,7 +1139,8 @@ def register_project_tools(mcp):
                 one character (SD*), case ignored. Empty = all.
             project_path: Optional project path. If None, uses active.
             limit: Max pin records (default 500); 0 lists every pin.
-            force_recompile: Save dirty docs and recompile from scratch
+            force_recompile: Save this project's edited sheets (nothing
+                else) and recompile from scratch
                 (5-10 s more), for a netlist that is surely fresh, e.g.
                 after the user edited sheets. ``proj_get_compile_freshness``
                 tells whether any doc is dirty.
@@ -994,8 +1235,7 @@ def register_project_tools(mcp):
             default_name = "netlist.net"
         else:
             lines = ["component,pin,pin_name,net"]
-            for comp, pin, pin_name, net in sorted(nodes):
-                lines.append(f"{comp},{pin},{pin_name},{net}")
+            lines.extend(csv_row(node) for node in sorted(nodes))
             text = "\n".join(lines) + "\n"
             default_name = "netlist.csv"
 
@@ -1063,6 +1303,27 @@ def register_project_tools(mcp):
             "project.load_project_sheets", params
         )
         return result
+
+    @mcp.tool()
+    async def proj_prepare_assembly_cpl(
+        pick_place_csv: str, profile_json: str, output_dir: str,
+    ) -> dict[str, Any]:
+        """Prepare an assembler-specific placement draft and orientation review.
+
+        Supply the native Altium pick-and-place CSV in mm and a version 1
+        assembler profile. The profile names the board, fitted parts, model
+        rotations, and centre offsets. See docs/assembly-cpl.md.
+        Refuse unmatched rows. Write into a new directory only. This never
+        changes the open board, imports a CPL or submits an order.
+
+        Args:
+            pick_place_csv: Original Altium CSV with Center-X(mm) and Center-Y(mm).
+            profile_json: Reviewed model rules and assembly variant assignments.
+            output_dir: New directory for review.csv and candidate_cpl.csv.
+        """
+        from ..export.assembly_cpl import prepare_cpl
+
+        return prepare_cpl(pick_place_csv, profile_json, output_dir)
 
     @mcp.tool()
     async def proj_export_jlc_assembly(
@@ -1173,7 +1434,7 @@ def register_project_tools(mcp):
             w = csv.writer(fh)
             w.writerow(["Comment", "Designator", "Footprint", "LCSC Part #"])
             for (comment, fp, part), refs in groups.items():
-                w.writerow([comment, ",".join(refs), fp, part])
+                w.writerow([text_cell(v) for v in (comment, ",".join(refs), fp, part)])
         with open(cpl_path, "w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["Designator", "Mid X", "Mid Y", "Layer", "Rotation"])
@@ -1181,7 +1442,7 @@ def register_project_tools(mcp):
                 x = (float(c.get("x", 0)) - ox) * MM_PER_MIL
                 y = (float(c.get("y", 0)) - oy) * MM_PER_MIL
                 side = "Bottom" if str(c.get("side", "")).lower().startswith("b") else "Top"
-                w.writerow([c["designator"], f"{x:.4f}mm", f"{y:.4f}mm", side,
+                w.writerow([text_cell(c["designator"]), f"{x:.4f}mm", f"{y:.4f}mm", side,
                             f"{float(c.get('rotation', 0)) % 360:g}"])
         out = {"ok": True, "board": board_doc, "bom_path": bom_path, "cpl_path": cpl_path,
                "parts": len(comps), "bom_rows": len(groups),
@@ -1537,16 +1798,18 @@ def register_project_tools(mcp):
         output_type: str,
         output_path: str = "",
     ) -> dict[str, Any]:
-        """Generate manufacturing output files from the active PCB.
+        """Say how to get a manufacturing output; it writes nothing itself.
 
-        Note: These may open Altium's export dialogs for configuration.
+        Altium has no command that writes one of these unattended. An
+        OutJob container does: proj_run_outjob runs one, and
+        proj_create_outjob makes an OutJob from one the user has.
 
         Args:
-            output_type: Type of output, "gerber", "drill", "pick_place", "ipc_netlist"
-            output_path: Optional output directory/file path
+            output_type: "gerber", "drill", "pick_place" or "ipc_netlist".
+            output_path: Where the output was wanted.
 
         Returns:
-            Dictionary confirming generation
+            ``generated`` (false) and ``reason``.
         """
         bridge = get_bridge()
         params: dict[str, Any] = {"output_type": output_type}
@@ -1817,7 +2080,7 @@ def register_project_tools(mcp):
         when Altium does not save, the project gets none. Run it afterwards
         with proj_run_outjob or proj_generate_fab_package.
 
-        ASK THE USER FIRST. With no ``source_outjob`` nothing is written:
+        Ask the user first. With no ``source_outjob`` nothing is written:
         the reply lists the OutJobs found in open projects. Ask the user
         which one to copy, or how they prefer their outputs (Gerber
         format and units, drill files, pick-and-place, BOM, folders) and
@@ -1931,6 +2194,11 @@ def register_project_tools(mcp):
                 "the board's layer stack could not be read, so the Gerber "
                 "layer set is the template's own: check it plots every "
                 "copper and plane layer")
+        elif not report.get("copper_layer_sets"):
+            report["copper_layers_note"] = (
+                "no Gerber or ODB++ layer selection in the source job took "
+                "the board's copper layers: check that every output plots "
+                "every copper and plane layer")
         # Altium writes the project's file. The clone is staged in the bridge
         # workspace and Altium saves it as the target, so no OutJob lands in
         # the project unless Altium itself saved it.
@@ -1977,16 +2245,17 @@ def register_project_tools(mcp):
 
     @mcp.tool()
     async def proj_export_dxf(output_path: str = "") -> dict[str, Any]:
-        """Export the active PCB to DXF (AutoCAD) format.
+        """Say how to export the active PCB to DXF; it writes nothing itself.
 
-        Requires an active PCB document. If output_path is omitted,
-        Altium may show a file-save dialog.
+        Altium's DXF exporter faults when a script starts it. The menu
+        command File > Export > DXF/DWG, with the board in front, is the
+        route left (app_menu).
 
         Args:
-            output_path: Full path for the output .dxf file (optional)
+            output_path: Where the .dxf file was wanted.
 
         Returns:
-            Dictionary confirming the export
+            ``success`` (false), ``generated`` (false) and ``reason``.
         """
         bridge = get_bridge()
         params: dict[str, Any] = {}
@@ -2218,7 +2487,7 @@ def register_project_tools(mcp):
                                  details=f"Altium answered {add!r}")
                 else:
                     run = await _send_run(bridge, {"container_name": dp.CONTAINER,
-                                                   "outjob_path": outjob}, 120.0)
+                                                   "outjob_path": outjob}, 120.0, work)
                     if isinstance(run, dict):
                         for key in ("dialog", "dialog_message", "run_raised"):
                             if run.get(key):
@@ -2323,13 +2592,14 @@ def register_project_tools(mcp):
         fab_tier: str = "standard",
         outer_oz: float = 1.0,
         fab_limits: Optional[dict[str, Any]] = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Execute a specific output container from an OutJob file.
 
         Containers are listed by `proj_list_outjob_containers`; both
         generated-file and publish (PDF) containers run.
 
-        SUCCESS MEANS A FILE WAS WRITTEN under ``output_dir`` after the
+        Success means a file was written under ``output_dir`` after the
         run started; a container bound to a managed release or with its
         outputs off runs cleanly and writes nothing. Output written
         elsewhere reads as ``success: false``, and ``reason`` says what
@@ -2360,6 +2630,9 @@ def register_project_tools(mcp):
                 (min_track, min_gap, min_drill, min_annular_ring,
                 min_hole_to_hole, min_mask_sliver, copper_to_edge;
                 copper_layer_counts a list), for a fab with no data here.
+            overwrite: answer Yes when Altium asks to overwrite an output
+                that is already there (``overwrite_answered``). Off, the
+                question comes back as ``dialog``.
 
         Returns:
             ``success``, ``container_name``, ``container_type``,
@@ -2375,9 +2648,11 @@ def register_project_tools(mcp):
         if refusal:
             return {"success": False, "container_name": container_name, **refusal}
         params: dict[str, Any] = {"container_name": container_name}
+        folder = ""
         if outjob_path:
             params["outjob_path"] = outjob_path
-            busy = _locked_outputs(await _outjob_output_dir(bridge, outjob_path, container_name))
+            folder = await _outjob_output_dir(bridge, outjob_path, container_name)
+            busy = _locked_outputs(folder)
             if busy:
                 return {"success": False, "container_name": container_name,
                         "files_in_use": busy, "reason": (
@@ -2386,7 +2661,7 @@ def register_project_tools(mcp):
                             "it cannot overwrite one: close them and run again. "
                             "Nothing was run.")}
         started_at = _time.time()
-        result = await _send_run(bridge, params, 120.0)
+        result = await _send_run(bridge, params, 120.0, folder, overwrite)
         judged = _judge_outjob_run(result, started_at, fresh_window_seconds)
         if isinstance(judged, dict) and checked:
             judged = {**judged, **checked}
@@ -2449,6 +2724,36 @@ def register_project_tools(mcp):
                 return boards[0] if boards else ""
         return ""
 
+    async def _board_holes(bridge) -> Optional[list[dict[str, Any]]]:
+        """Every drilled via and pad of the focused board, in mm, for the
+        fab check's hole gaps; None when Altium did not give them."""
+        from .rows import decode_reply, encode_where, field_types
+        wanted = {"via": "x,y,hole", "pad": ("x,y,hole,hole_type,hole_width,rotation,"
+                                             "hole_rotation,plated")}
+        holes: list[dict[str, Any]] = []
+        try:
+            for kind, fields in wanted.items():
+                types = await field_types(bridge, "pcb", kind)
+                offset = 0
+                while True:
+                    reply = decode_reply(await bridge.send_command_async(
+                        "rows.read_rows",
+                        {"doc": "pcb", "kind": kind, "fields": fields,
+                         "where": encode_where(["hole>0"] if kind == "pad" else "",
+                                               types, "mm"),
+                         "offset": str(offset), "limit": "5000"},
+                        timeout=180.0), types, "mm")
+                    data = reply.get("data", reply) if isinstance(reply, dict) else {}
+                    names = data.get("fields") or []
+                    for row in data.get("rows") or []:
+                        holes.append(dict(zip(names, row)))
+                    if not data.get("more"):
+                        break
+                    offset += len(data.get("rows") or []) or 5000
+        except Exception:                                         # noqa: BLE001
+            return None
+        return holes
+
     async def _fab_gate(bridge, outjob_path, containers, fab, fab_tier, outer_oz,
                         fab_limits=None):
         """``(refusal, note)`` for containers about to write fab files: the
@@ -2498,7 +2803,7 @@ def register_project_tools(mcp):
         checked = check_board(stats if isinstance(stats, dict) else {},
                               (rules or {}).get("rules") or [] if isinstance(rules, dict) else [],
                               fab, tier=fab_tier, outer_oz=outer_oz,
-                              limits=fab_limits)
+                              limits=fab_limits, holes=await _board_holes(bridge))
         checked["board"] = board or str((rules or {}).get("board_path") or "") \
             if isinstance(rules, dict) else board
         checked["fab_outputs"] = kinds
@@ -2535,20 +2840,42 @@ def register_project_tools(mcp):
                 break
         return busy
 
-    async def _send_run(bridge, params, timeout):
+    async def _send_run(bridge, params, timeout, folder, overwrite=False):
         """One container run. A dialog Altium raises during or after the
         run comes back as a reply to judge, not an exception: the output is
         often written already (a NullReference error after a full Gerber
-        set, 2026-10-21), and only the folder can say so."""
+        set, 2026-10-21), and only ``folder``, the container's own, can say
+        so. The caller asks for it before the run: once a dialog holds
+        Altium, nothing can be asked."""
         from ..bridge.exceptions import AltiumTimeoutError
+        from ..ui.dialog_answer import Pass
+        from .answering import send_carrying_on
 
         outjob = params.get("outjob_path", "")
-        # Asked before the run: once a dialog holds Altium, nothing can be.
-        folder = await _outjob_output_dir(
-            bridge, outjob, params["container_name"]) if outjob else ""
         try:
-            return await bridge.send_command_async(
-                "project.run_outjob", params, timeout=timeout)
+            if overwrite:
+                # OCR reads "overwrite" as "ovenvrite" in a system font, so
+                # the match is on the sentence before it.
+                reply, answered = await send_carrying_on(
+                    bridge, "project.run_outjob", params,
+                    {"Confirm": Pass("Yes", says="already exists")}, timeout)
+            else:
+                reply, answered = await bridge.send_command_async(
+                    "project.run_outjob", params, timeout=timeout), []
+            if not isinstance(reply, dict):
+                return reply
+            reply = dict(reply)
+            if answered:
+                reply["overwrite_answered"] = answered
+            # The first run after an OutJob is loaded can write to another
+            # folder than the one it named before: Altium settles the path
+            # as it runs.
+            ran = reply.get("outjob_path") or outjob
+            wrote = await _outjob_output_dir(
+                bridge, ran, params["container_name"]) if ran else ""
+            if wrote and wrote != reply.get("output_dir"):
+                reply["output_dir"] = wrote
+            return reply
         except AltiumTimeoutError as exc:
             dialogs = (exc.details or {}).get("dialogs")
             if not dialogs:
@@ -2713,6 +3040,7 @@ def register_project_tools(mcp):
         fab_tier: str = "standard",
         outer_oz: float = 1.0,
         fab_limits: Optional[dict[str, Any]] = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Run every container in an OutJob and report what each produced.
 
@@ -2729,6 +3057,7 @@ def register_project_tools(mcp):
             fab, fab_tier, outer_oz: as proj_run_outjob; nothing runs
                 when a container writes fab files and the board is
                 outside the fab's limits.
+            overwrite: as proj_run_outjob.
 
         Returns:
             Dict with ``ok``, ``outjob_path``, ``containers_run``
@@ -2766,16 +3095,18 @@ def register_project_tools(mcp):
                 continue
             started_at = _time.time()
             params: dict[str, Any] = {"container_name": name}
+            folder = ""
             if outjob_path:
                 params["outjob_path"] = outjob_path
-                busy = _locked_outputs(await _outjob_output_dir(bridge, outjob_path, name))
+                folder = await _outjob_output_dir(bridge, outjob_path, name)
+                busy = _locked_outputs(folder)
                 if busy:
                     per_container.append({
                         "container": name, "ok": False, "files_in_use": busy,
                         "reason": "outputs open in another program; close them "
                                   "and run again (not run)"})
                     continue
-            run = await _send_run(bridge, params, 300.0)
+            run = await _send_run(bridge, params, 300.0, folder, overwrite)
             judged = _judge_outjob_run(run, started_at, fresh_window_seconds)
             judged = judged if isinstance(judged, dict) else {}
             out_dir = judged.get("output_dir")
@@ -2829,24 +3160,27 @@ def register_project_tools(mcp):
         fab_tier: str = "standard",
         outer_oz: float = 1.0,
         fab_limits: Optional[dict[str, Any]] = None,
+        overwrite: bool = False,
     ) -> dict[str, Any]:
         """Generate a fabrication package from an OutJob (Gerbers, NC drill,
         IPC-356, pick-and-place, assembly, BOM) and report every file produced.
 
         Those formats exist only as OutJob containers, so this runs every
-        container in the OutJob and lists the files each wrote; STEP and
-        DXF are optional extra exports. The OutJob's outputs must already
+        container in the OutJob and lists the files each wrote; STEP is
+        an optional extra export. The OutJob's outputs must already
         be enabled: a script cannot switch them on.
 
         Args:
             outjob_path: path to the .OutJob; omit to use the first one in the
                 focused project.
             include_step: also export a STEP 3D model of the active PCB.
-            include_dxf: also export a DXF of the active PCB.
+            include_dxf: ask for a DXF too. None is written (see
+                proj_export_dxf); ``extras`` gives the reason.
             fresh_window_seconds: files modified within this window before a
                 container ran still count as newly produced.
             fab, fab_tier, outer_oz: as proj_run_outjob; nothing is
                 generated while the board is outside the fab's limits.
+            overwrite: as proj_run_outjob.
 
         Returns:
             {"ok", "outjob_path", "containers_run", "results" (per-container
@@ -2886,16 +3220,18 @@ def register_project_tools(mcp):
                 continue
             started_at = _time.time()
             params: dict[str, Any] = {"container_name": name}
+            folder = ""
             if outjob_path:
                 params["outjob_path"] = outjob_path
-                busy = _locked_outputs(await _outjob_output_dir(bridge, outjob_path, name))
+                folder = await _outjob_output_dir(bridge, outjob_path, name)
+                busy = _locked_outputs(folder)
                 if busy:
                     per_container.append({
                         "container": name, "ok": False, "files_in_use": busy,
                         "reason": "outputs open in another program; close them "
                                   "and run again (not run)"})
                     continue
-            run = await _send_run(bridge, params, 300.0)
+            run = await _send_run(bridge, params, 300.0, folder, overwrite)
             judged = _judge_outjob_run(run, started_at, fresh_window_seconds)
             judged = judged if isinstance(judged, dict) else {}
             out_dir = judged.get("output_dir")
@@ -3248,6 +3584,7 @@ def register_project_tools(mcp):
         alternate_library: str = "",
         alternate_lib_ref: str = "",
         alternate_footprint: str = "",
+        alternate_db_table: str = "",
     ) -> dict[str, Any]:
         """Set one part's entry in a project variant: fitted, not fitted,
         an alternate part, or no entry at all.
@@ -3256,7 +3593,8 @@ def register_project_tools(mcp):
         it when it has one, and with ``kind="remove"`` deletes it, varied
         parameter values included, so the part follows the base design
         again. Parameter values: ``proj_set_parameter_variation``. The part is found by its
-        designator in the compiled project; the entry is read back.
+        designator in the compiled project; the entry is read back. An
+        entry made before the part was renamed takes its new designator.
 
         Args:
             variant: The variant's name or description.
@@ -3266,20 +3604,27 @@ def register_project_tools(mcp):
                 which Altium keeps as the part's varied Comment.
             project_path: The .PrjPcb. Defaults to the focused project.
             alternate_library: For ``alternate``: the library the
-                alternate comes from, e.g. "Miscellaneous Devices.IntLib".
-                Without it Altium saves the entry but loads it back as
-                fitted when the project is reopened.
-            alternate_lib_ref: The alternate's symbol in that library;
+                alternate comes from, e.g. "Miscellaneous Devices.IntLib"
+                or a .DbLib path/name. Without it Altium saves the entry
+                but loads it back as fitted when the project is reopened.
+            alternate_lib_ref: The alternate's symbol/key in that library;
                 defaults to ``alternate_part``.
             alternate_footprint: The alternate's footprint when it differs
                 from the base part's.
+            alternate_db_table: For a ``.DbLib`` alternate: the database
+                table name (e.g. ``"Resistor$"``). Sets a DbLib link
+                (``library_identifier_kind = 3``), checks the row is there
+                and fills in its parameters and footprint. A DbLib named
+                without its folder is looked up among the project's
+                documents, then the installed libraries.
 
         Save the project (proj_save) to keep the change.
 
         Returns:
             ``before`` and ``after`` (the entry's kind, or "none"),
-            ``alternate_part``, ``alternate_link``, ``unique_id`` and
-            ``applied``.
+            ``alternate_part``, ``alternate_link``, ``unique_id``,
+            ``designator_was`` (the entry's old designator when it was
+            rewritten, else "") and ``applied``.
         """
         kind = kind.strip().lower()
         if kind not in ("fitted", "not_fitted", "alternate", "remove"):
@@ -3295,14 +3640,69 @@ def register_project_tools(mcp):
             params["alternate_part"] = alternate_part.strip()
         for key, value in (("alternate_library", alternate_library),
                            ("alternate_lib_ref", alternate_lib_ref),
-                           ("alternate_footprint", alternate_footprint)):
+                           ("alternate_footprint", alternate_footprint),
+                           ("alternate_db_table", alternate_db_table)):
             if value.strip():
                 if kind != "alternate":
                     return {"ok": False, "reason": f"{key} is for kind alternate"}
                 params[key] = value.strip()
+        alt_lib = params.get("alternate_library", "")
+        alt_table = params.get("alternate_db_table", "")
+        if alt_table and not alt_lib:
+            return {"ok": False, "reason": (
+                "alternate_db_table requires alternate_library")}
+        if alt_lib.lower().endswith(".dblib") and not alt_table:
+            return {"ok": False, "reason": (
+                "a .DbLib alternate requires alternate_db_table")}
+        bridge = get_bridge()
+        if kind == "alternate" and alt_table:
+            # The row fills the entry's parameters, so a DbLib named
+            # without its folder is found first, where Altium finds it:
+            # read without its row, the entry would keep the parameters
+            # of the alternate it had before.
+            if not (PureWindowsPath(alt_lib).is_absolute()
+                    or alt_lib.startswith("/")):
+                found_lib = await _dblib_full_path(bridge, alt_lib, project_path)
+                if not found_lib:
+                    return {"ok": False, "error": "DBLIB_NOT_FOUND",
+                            "reason": (f"{alt_lib} is not a document of the "
+                                       "project or an installed library; "
+                                       "give its full path. Nothing was "
+                                       "changed")}
+                alt_lib = found_lib
+                params["alternate_library"] = found_lib
+            alt_key = params.get("alternate_lib_ref") or params["alternate_part"]
+            row = await bridge.send_command_async(
+                "library.get_dblib_record",
+                {"library_path": alt_lib, "table": alt_table, "key": alt_key},
+                timeout=120.0)
+            if not (isinstance(row, dict) and row.get("found")):
+                return {"ok": False, "error": "DBLIB_ROW_NOT_FOUND",
+                        "reason": (f"{alt_key!r} is not a row of "
+                                   f"{alt_table!r} in {alt_lib}; "
+                                   "nothing was changed"),
+                        "lookup": row}
+            rows_found = row.get("match_count")
+            read_all = row.get("scan_capped") is not True
+            if rows_found != 1 or not read_all:
+                why = (f"{rows_found} rows have it" if read_all
+                       else "the lookup stopped before the end of the table")
+                return {"ok": False, "error": "DBLIB_KEY_NOT_UNIQUE",
+                        "reason": (f"{alt_key!r} in {alt_table!r}: {why}; "
+                                   "nothing was changed"),
+                        "lookup": row}
+            prints = row.get("footprints") or []
+            if not params.get("alternate_footprint") and prints:
+                fp_ref = str(prints[0].get("ref") or "").strip()
+                if fp_ref:
+                    params["alternate_footprint"] = fp_ref
+            param_pairs = _dblib_variation_params(
+                row, alt_table, alt_key, params.get("alternate_footprint", ""))
+            if param_pairs:
+                params["set_parameters"] = "~~".join(param_pairs)
         if project_path:
             params["project_path"] = project_path
-        return await get_bridge().send_command_async(
+        return await bridge.send_command_async(
             "project.set_component_variation", params, timeout=120.0)
 
     @mcp.tool()
@@ -3334,8 +3734,10 @@ def register_project_tools(mcp):
 
         Returns:
             ``parameters`` (the part's varied values afterwards),
-            ``entry_created``, ``not_on_part`` (names the part does not
-            carry, written anyway), ``not_applied`` and ``applied``.
+            ``entry_created``, ``designator_was`` (as
+            proj_set_component_variation), ``not_on_part`` (names the part
+            does not carry, written anyway), ``not_applied`` and
+            ``applied``.
         """
         if not variant.strip() or not designator.strip():
             return {"ok": False, "reason": "variant and designator are required"}
@@ -3535,8 +3937,25 @@ def register_project_tools(mcp):
             params["structure"] = "true"
         if project_path:
             params["project_path"] = project_path
-        return await get_bridge().send_command_async(
+        from ..scope import to_wire
+        bridge = get_bridge()
+        out = await bridge.send_command_async(
             "project.get_net_items", params, timeout=120.0)
+        nets = _rows(out, "nets")
+        scope = to_wire(f"project:{project_path}" if project_path else "project")
+        for key, (kind, field) in OWN_TEXT.items():
+            if not any(isinstance(n, dict) and n.get(key) for n in nets):
+                continue
+            placed = await bridge.send_command_async("generic.query_objects", {
+                "scope": scope, "object_type": kind, "filter": "",
+                "properties": f"{field},Location.X,Location.Y"}, timeout=120.0)
+            rows = placed.get("objects") if isinstance(placed, dict) else None
+            if isinstance(rows, list):
+                own_texts(nets, key, rows)
+            else:
+                out.setdefault("notes", []).append(
+                    f"{key}: their own text could not be read, so text is the net's name")
+        return out
 
     @mcp.tool()
     async def proj_step_export_options(options: Optional[dict] = None) -> dict[str, Any]:
@@ -3596,22 +4015,83 @@ def register_project_tools(mcp):
         and ``physical``: per copy of the sheet (one per channel), the
         ``instance`` and the ``net`` it joins across the project. They
         differ when a name from another sheet wins. ``x`` / ``y`` (mils)
-        tell apart items of one name.
+        tell apart items of one name. An entry's ``name`` is its own name
+        on the sheet, which is what it is matched to the child's ports by.
 
         Args:
             project_path: The .PrjPcb. Default: the focused project.
         """
+        from ..scope import to_wire
         params = {"project_path": project_path} if project_path else {}
-        out = await get_bridge().send_command_async(
+        bridge = get_bridge()
+        out = await bridge.send_command_async(
             "project.get_hierarchy", params, timeout=180.0)
         sheets = _rows(out, "sheets")
         if sheets:
             for s in sheets:
                 if isinstance(s, dict) and isinstance(s.get("parents"), list):
                     s["parents"] = list(dict.fromkeys(s["parents"]))
+            placed = await bridge.send_command_async("generic.query_objects", {
+                "scope": to_wire(f"project:{project_path}" if project_path else "project"),
+                "object_type": "eSheetEntry", "filter": "",
+                "properties": "Name,Location.X,Location.Y"}, timeout=180.0)
+            rows = placed.get("objects") if isinstance(placed, dict) else None
+            if isinstance(rows, list):
+                name_entries(sheets, rows)
+            else:
+                out["note"] = ("the sheet entries' own names could not be read, so "
+                               "entries carry the name of the net at them")
             body = out.get("result", out) if isinstance(out.get("result"), dict) else out
             out["problems"] = hierarchy_problems(sheets, str(body.get("top") or ""))
         return out
+
+    @mcp.tool()
+    async def proj_get_physical_designators(
+        project_path: Optional[str] = None,
+        designators: Optional[list[str]] = None,
+        pins: bool = False,
+    ) -> dict[str, Any]:
+        """List each compiled component's designators on every sheet instance.
+
+        A compile makes one physical document per sheet, and one per
+        channel of a repeated sheet. Each entry in ``documents`` gives
+        the ``instance``, ``instance_path``, ``channel_index``,
+        ``channel_prefix`` and ``sheet`` file, and its ``components``:
+        ``physical``, ``full_physical``, ``logical``, ``full_logical``,
+        ``calculated`` and ``unique_id``. A part of a repeated sheet is
+        listed once per channel; a multi-part part on each sheet holding
+        one of its parts.
+
+        Args:
+            project_path: The .PrjPcb. Default: the focused project.
+            designators: Only the components answering to one of these by
+                any of their four designators, case ignored; a document
+                with none is left out, and ``not_found`` names the ones
+                nothing answered to. Default: every component.
+            pins: Also list each component's pins on that copy: ``pin``,
+                ``name``, ``full_name`` and the ``net`` the pin joins
+                across the project. A multi-part part's pins answer a net
+                only for the part on that sheet ("?" for the rest). Large
+                on a big project: name the designators.
+
+        Returns:
+            ``project``, ``physical_documents`` (false: the project had
+            none and its sheets were read instead), ``document_count``,
+            ``component_count``, ``read_errors``, ``not_found`` and
+            ``documents``.
+        """
+        cleaned = [str(d).strip() for d in (designators or []) if str(d).strip()]
+        if any("~~" in d for d in cleaned):
+            return {"ok": False, "reason": "a designator cannot contain '~~'"}
+        params: dict[str, Any] = {}
+        if project_path:
+            params["project_path"] = project_path
+        if cleaned:
+            params["designators"] = "~~".join(cleaned)
+        if pins:
+            params["pins"] = "true"
+        return await get_bridge().send_command_async(
+            "project.get_physical_designators", params, timeout=180.0)
 
     @mcp.tool()
     async def proj_component_models(project_path: str = "", designator: str = "",
@@ -4116,9 +4596,9 @@ def register_project_tools(mcp):
         Args:
             designator: Component designator (e.g., "U1", "R8")
             project_path: Optional project path. If None, uses active.
-            force_recompile: SaveAll + invalidate cache + recompile
-                before reading. Use when you need a guaranteed-fresh
-                netlist.
+            force_recompile: Save this project's edited sheets,
+                invalidate the cache and recompile before reading. Use
+                when you need a guaranteed-fresh netlist.
             pins: Only these pins, by number or name; ``pins_left_out``
                 counts the rest.
             connected_only: Leave out pins on no net ("" or "?").
@@ -4195,9 +4675,9 @@ def register_project_tools(mcp):
         Args:
             designators: List of component designators.
             project_path: Optional project path.
-            force_recompile: SaveAll + invalidate cache + recompile
-                before reading. Use when you need a guaranteed-fresh
-                netlist.
+            force_recompile: Save this project's edited sheets,
+                invalidate the cache and recompile before reading. Use
+                when you need a guaranteed-fresh netlist.
             pins: Only these pins (number or name) of each component;
                 ``pins_left_out`` counts the rest.
             connected_only: Leave out pins on no net ("" or "?").
@@ -4326,19 +4806,27 @@ def register_project_tools(mcp):
         return out
 
     @mcp.tool()
-    async def proj_force_recompile() -> dict[str, Any]:
-        """Flush all dirty docs, invalidate the compile cache, and recompile.
+    async def proj_force_recompile(project_path: str = "") -> dict[str, Any]:
+        """Save one project's edited sheets, drop the compile cache, recompile.
 
-        For a netlist that is surely fresh. The compile ticks before and
+        For a netlist that is surely fresh. Only that project's schematic
+        sheets and harness files that are modified or were edited are
+        saved; its board, libraries and project file, other projects and
+        free documents are not written. The compile ticks before and
         after show the recompile happened.
+
+        Args:
+            project_path: The open project (full .PrjPcb path); empty means
+                the focused project.
 
         Returns:
             Dict with recompiled, prev_compile_tick, new_compile_tick,
-            project path.
+            sheets_saved and project path.
         """
         bridge = get_bridge()
+        params = {"project_path": project_path} if project_path else {}
         return await bridge.send_command_async(
-            "project.force_recompile", {}, timeout=120.0
+            "project.force_recompile", params, timeout=120.0
         )
 
     @mcp.tool()
@@ -4476,7 +4964,8 @@ def register_project_tools(mcp):
             success, pcb_path, mapping counts, components added, removed
             and in sync, ``change_order``, and ``after_sync``:
             ``footprint_mismatch``, ``missing_on_board``,
-            ``diff_pairs_removed`` (board-only pairs),
+            ``diff_pairs_removed`` and ``net_classes_removed``
+            (board-only ones the update deleted),
             ``pad_nets`` (pads ``unbound`` or ``mismatched``).
             ``change_order.failed_lines``: failed lines read by OCR (0/O,
             1/l slips); a mismatch it explains carries ``eco_line``
@@ -4485,13 +4974,15 @@ def register_project_tools(mcp):
         """
         bridge = get_bridge()
         pairs_before = await _pair_names(bridge)
+        classes_before = await _net_class_names(bridge)
         result, driven = await send_answering(
             bridge, "project.update_pcb", {}, change_order.TITLE, change_order.STEPS,
             on_the_way=change_order.ON_THE_WAY)
         failed = _record_change_order(result, driven)
         if isinstance(result, dict):
             try:
-                result["after_sync"] = await _after_sync(bridge, pairs_before, failed)
+                result["after_sync"] = await _after_sync(
+                    bridge, pairs_before, failed, classes_before)
             except Exception as exc:            # noqa: BLE001 - a report only
                 result["after_sync"] = {"error": f"not read: {exc}"}
         return result
@@ -4554,12 +5045,15 @@ def register_project_tools(mcp):
     async def proj_sync_schematic() -> dict[str, Any]:
         """Push PCB changes back to schematic (back-annotate ECO).
 
-        Design > Update Schematic, compiled before and after. A change
-        order it opens is answered as in proj_sync_pcb.
+        Design > Update Schematic with the project's board in front,
+        compiled before and after. A change order it opens is answered
+        as in proj_sync_pcb.
 
         Returns:
             success, pcb_path, mapping counts, components added and
-            removed, in_sync, ``change_order``.
+            removed, ``components_in_sync`` (the same parts on both
+            sides; values, footprints and nets are not compared),
+            ``change_order``.
         """
         bridge = get_bridge()
         result, driven = await send_answering(

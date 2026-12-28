@@ -3,6 +3,7 @@
 """EDA Agent MCP Server - Main entry point + CLI subcommands."""
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -10,12 +11,27 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
-from mcp.server.fastmcp import FastMCP
 
-from .tools import (
-    BACKENDS, DEFAULT_BACKEND, DEFAULT_TOOLSET, TOOLSETS, register_backend,
-)
+# Run as ``python -m eda_agent.server`` this module is ``__main__``; a later
+# ``import eda_agent.server`` (the dashboard does one) would otherwise load
+# it a second time, a second server with its own tools.
+if __name__ == "__main__":
+    sys.modules.setdefault("eda_agent.server", sys.modules[__name__])
+
+from .surface import BACKENDS, DEFAULT_BACKEND, DEFAULT_TOOLSET, TOOLSETS
 from .config import get_config
+
+
+def register_backend(mcp, backend: str = DEFAULT_BACKEND,
+                     toolset: str = DEFAULT_TOOLSET) -> str:
+    """Register one backend's tools on ``mcp`` (tools.register_backend).
+
+    The tools package is imported here and not at the top of this module:
+    it imports every tool module, seconds of work a server started to
+    serve does after it has answered the client (see _register_tools).
+    """
+    from .tools import register_backend as register
+    return register(mcp, backend, toolset)
 
 logger = logging.getLogger("eda_agent")
 
@@ -118,6 +134,11 @@ def setup_logging() -> None:
 # with this set for terminal use. Altium is the default so existing installs
 # are unaffected.
 ACTIVE_BACKEND = os.environ.get("EDA_AGENT_BACKEND", DEFAULT_BACKEND)
+# Normalised here as registration does, since the server is named for it
+# before its tools are registered.
+ACTIVE_BACKEND = (ACTIVE_BACKEND or DEFAULT_BACKEND).strip().lower()
+if ACTIVE_BACKEND not in BACKENDS:
+    ACTIVE_BACKEND = DEFAULT_BACKEND
 
 # Some MCP clients cap tool count or stall serializing hundreds of schemas
 # at startup. EDA_AGENT_TOOLSET=minimal advertises only tool_catalog and
@@ -138,57 +159,13 @@ ACTIVE_TOOLSET = os.environ.get("EDA_AGENT_TOOLSET", DEFAULT_TOOLSET)
 # Deliberately short. This is prepended to a client's context on every
 # session, so it earns its place by covering the mistakes that actually
 # happened and nothing else.
-#: The schematic-engine paragraph, per backend, because the tools it
-#: names are not the same on each. The Altium surface carries the whole
-#: family; EasyEDA carries the plan-building half and emits through its
-#: own tool; KiCad carries neither, so it gets no paragraph rather than
-#: a paragraph naming tools that are not there. A preamble that names a
-#: missing tool is read first and trusted most, which is the worst place
-#: for a dead end.
-#: Altium draws from a hand template (decided 2026-10-20: the automatic
-#: layout is being retired; a planned template came out clean first time
-#: where the engine did not after many rounds).
-_ENGINE_ALTIUM = (
-    "A SCHEMATIC IS DRAWN FROM A HAND TEMPLATE. Plan the sheet the way\n"
-    "an engineer draws it, every coordinate on the 100 mil grid: the IC\n"
-    "in the middle, supply rails as straight wires with their capacitors\n"
-    "hanging straight down to ground, a feedback divider as a vertical\n"
-    "stack whose midpoint runs straight across to its pin, net labels\n"
-    "only where a signal leaves the block. Read each symbol's pins with\n"
-    "lib_get_pin_list, write the template (parts, wires through pin\n"
-    "anchors like U1.EN, power ports, labels and the expected nets),\n"
-    "check it with sch_preview_template and look at its PNG, then draw\n"
-    "it with sch_draw_template. That places the parts, works out every\n"
-    "pin end, checks the wiring against the placed pins and refuses a\n"
-    "short or a misplaced part before the first wire.\n"
-    "\n"
-    "To CHANGE a block, redraw it from a template on a fresh sheet\n"
-    "rather than moving parts one at a time. The sch_ and obj_ tools\n"
-    "are for small repairs.\n"
-    "\n"
-)
-
-_ENGINE_EASYEDA = (
-    "A SCHEMATIC IS DRAWN FROM A HAND TEMPLATE. Build the DesignPlan,\n"
-    "then plan the sheet the way an engineer draws it, every coordinate\n"
-    "on the 100 mil grid: the IC in the middle, rails as straight wires\n"
-    "with their capacitors hanging straight down to ground, a divider\n"
-    "whose midpoint runs straight across to its pin, net labels only\n"
-    "where a signal leaves the block. easyeda_emit_template returns the\n"
-    "calls that place the parts there; run them, read the pins back with\n"
-    "easyeda_get_schematic_pins, and easyeda_emit_template_connections\n"
-    "checks the template's wiring against those pins and the plan's\n"
-    "nets and returns the calls that draw it.\n"
-    "\n"
-)
-
-_ENGINE_PARAGRAPHS = {
-    "altium": _ENGINE_ALTIUM,
-    "both": _ENGINE_ALTIUM,
-    "easyeda": _ENGINE_EASYEDA,
-    "kicad": "",
-}
-
+#
+# And short enough to arrive whole: Claude Code passes on only the first
+# CLIENT_INSTRUCTIONS_LIMIT characters. At 4,683 the preamble lost its
+# end there, mid-word in the length rule, so the sentence saying a plain
+# length is in the session's unit "whatever its description says" never
+# reached a client reading descriptions that say mils (#448).
+CLIENT_INSTRUCTIONS_LIMIT = 4096
 
 # Altium only: it is the backend with tools that drive the interface. The
 # week of 2026-09-19 produced three separate sessions that fell back to
@@ -203,21 +180,18 @@ _ENGINE_PARAGRAPHS = {
 # click themselves. His rule (2026-10-23): the API route when there is
 # one, otherwise the interface, without asking.
 _UI_AUTOMATION_ALTIUM = (
-    "API FIRST, THEN THE INTERFACE, WITHOUT ASKING. The app_ tools that\n"
-    "press buttons, pick menus and type into Altium's dialogs\n"
-    "(app_menu, app_ui, app_press_dialog_button, app_drive_dialogs and\n"
-    "the rest) come second to an API tool. When an API tool seems to fail or be\n"
-    "missing, the cause has usually been a wrong argument or a tool that\n"
-    "was not found, and driving a dialog instead has ended with Altium\n"
-    "crashed, so first {reach} with what you are trying to do. When there\n"
-    "is no API route, drive the interface yourself and carry on: never\n"
-    "ask the user to click, pick a menu or press a button you can press.\n"
-    "Read every dialog you raise (app_list_open_dialogs, app_screenshot)\n"
-    "and answer it as the task requires; needs_a_human marks one the\n"
-    "dialog driver will not answer blindly, not one to hand to the user.\n"
-    "Ask the user only for a decision that is theirs, never for a click.\n"
-    "Say in your report which step needed the interface: a missing API\n"
-    "route is worth reporting, because it gets fixed.\n"
+    "API tools first, then the interface. The app_ tools that press\n"
+    "buttons, pick menus and type into dialogs (app_menu, app_ui,\n"
+    "app_drive_dialogs ...) come second. An API tool that seemed to fail\n"
+    "or be missing has usually had a wrong argument or was not found, and\n"
+    "driving a dialog instead has crashed Altium: first {reach} with\n"
+    "what you are trying to do. When there is no API route,\n"
+    "drive the interface yourself: never ask the user to click, pick a\n"
+    "menu or press a button you can press. Answer every dialog you raise\n"
+    "(app_screenshot, app_list_open_dialogs) as the task requires;\n"
+    "needs_a_human marks one the driver will not answer blindly, not one\n"
+    "for the user. Ask the user only for decisions. Say which step needed\n"
+    "the interface: a missing API route gets fixed.\n"
     "\n"
 )
 
@@ -231,17 +205,15 @@ _UI_AUTOMATION_PARAGRAPHS = {
 
 #: The length rule, the same on every backend (lengths.py).
 _UNITS = (
-    "LENGTHS IN MILS OR MM. Each session works in one unit, mil or mm:\n"
-    "length_units reads or sets it; a new session starts in the unit\n"
-    "chosen on the Config tab (mil unless changed). A length whose name\n"
-    "has no unit (x, width, hole_size) is in the session's unit, in\n"
-    "arguments and in replies, whatever its description says. A name with\n"
-    "a unit always means it: thickness_mils is mils, and thickness_mm may\n"
-    "be given in its place. Replies rename such keys to the session's\n"
-    "unit and say length_units. One call can use the other unit by giving\n"
-    "length_units beside its arguments.\n"
+    "Lengths: each session works in one unit, mil or mm\n"
+    "(length_units reads or sets it; mil unless set otherwise). A length\n"
+    "whose name has no unit (x, width, hole_size) is in the session's\n"
+    "unit, in arguments and replies, even where its description says\n"
+    "mils. A name with a unit means it: thickness_mils is mils,\n"
+    "thickness_mm may replace it, and replies rename such keys to the\n"
+    "session's unit and say length_units. length_units beside a call's\n"
+    "arguments sets the unit for that call alone.\n"
 )
-
 
 def build_server_instructions(
     toolset: str = DEFAULT_TOOLSET, backend: str = DEFAULT_BACKEND
@@ -254,74 +226,60 @@ def build_server_instructions(
     saying which applies is the difference between guidance and a dead
     end for the clients that most need the guidance.
 
-    The backend does the same job for the schematic paragraph: the
-    template tools differ per backend, so naming Altium's to a KiCad
-    client would send it looking for a tool that backend never registers.
+    What applies to one kind of document is not here: tool_guide gives
+    it for a document_kind (briefings.py), and the line pointing there is
+    left out for a backend that has no briefing.
     """
+    from .briefings import KINDS, briefing
     if (toolset or DEFAULT_TOOLSET).strip().lower() == "minimal":
-        reach = ('reach tool_guide through tool_invoke, since this server '
-                 'is advertising only the two meta-tools,')
+        reach = 'reach tool_guide through tool_invoke'
     else:
         reach = "call tool_guide"
-    engine = _ENGINE_PARAGRAPHS.get(
-        (backend or DEFAULT_BACKEND).strip().lower(), _ENGINE_ALTIUM)
+    kinds = [k for k in KINDS if briefing(k, backend or DEFAULT_BACKEND)]
+    briefed = (f"Before working on a document, {reach} with its\n"
+               f"document_kind and no task ({', '.join(kinds)}):\n"
+               "it gives what to know for that kind first.\n\n") if kinds else ""
     ui = _UI_AUTOMATION_PARAGRAPHS.get(
         (backend or DEFAULT_BACKEND).strip().lower(), _UI_AUTOMATION_ALTIUM)
     ui = ui.replace("{reach}", reach)
     altium = (backend or DEFAULT_BACKEND).strip().lower() in ("altium", "both")
     items = (
-        "ONE CALL FOR MANY. Nearly every tool takes items: a list of its own\n"
-        "arguments, one dict per item, with arguments given beside it\n"
-        "applying to all. Twenty arcs, ten pin renames or a column of net\n"
-        + ("labels are one call and one undo step in Altium, not twenty\n"
+        "One call for many: nearly every tool takes items, a list of its own\n"
+        "arguments, one dict per item; arguments beside it apply to all.\n"
+        "Twenty arcs or ten pin renames are one call"
+        + (" and one undo step in Altium\n"
            "(up to 200 items a request). The reply gives each item's result\n"
-           "in order and says which failed; items run before a failure stay\n"
-           "applied. A tool named in the plural (pcb_place_arcs) takes its\n"
-           "list directly.\n"
+           "in order and which failed; items before a failure stay applied.\n"
+           "A plural tool (pcb_place_arcs) takes its list directly.\n"
            if altium else
-           "labels are one call, not twenty. The reply lists each item's\n"
-           "result in order.\n")
+           ", not twenty. The reply lists\n"
+           "each item's result in order.\n")
         + "A single call works as it always has.\n"
         "\n"
-        "NO SERVER OF YOUR OWN. Call these tools through this connection.\n"
-        "Never write a script that starts eda-agent as its own MCP server\n"
-        "to call tools in a loop: that server is refused. Many objects go\n"
-        "in one call's items.\n"
-        "\n"
-        + ("ON A BOARD, FILTER WHERE ALTIUM CAN LOOK IT UP. An obj_ filter\n"
-           "with an exact Net=, Component=, Layer= or BoundsLeft/BoundsBottom\n"
-           "goes straight to its objects; any other condition (X=, Y=, Name)\n"
-           "is checked on every object of the type, seconds on a busy board.\n"
-           "pcb_get_copper reads one layer's copper in bulk. tool_guide names\n"
-           "the quick route for a task.\n"
-           "\n" if altium else ""))
+        "Call these tools through this connection.\n"
+        "A script that starts eda-agent as its own MCP server is refused;\n"
+        "many objects go in one call's items.\n"
+        "\n")
     return (
-        "Tools are grouped by the DOCUMENT they act on, and mixing them up\n"
-        "is the most common error here: lib_ acts on a .PcbLib or .SchLib,\n"
-        "pcb_ on an open .PcbDoc, sch_ on an open .SchDoc, and obj_ on\n"
-        "either, by the object type it is given (eTrackObject acts on the\n"
-        "active board). A board tool aimed at a library does not always\n"
-        "fail. It can resolve some other open board and report success for\n"
-        "work you never asked for."
-        + (" (pcb_layer_view, pcb_pad_relief and\n"
-           "pcb_renumber_pads also act on a .PcbLib in front.)"
-           if altium else "")
-        + "\n"
+        "Tools are grouped by the document they act on, and mixing them up\n"
+        "is the most common error: lib_ acts on a .PcbLib or .SchLib, pcb_\n"
+        "on an open .PcbDoc, sch_ on an open .SchDoc, obj_ on either by the\n"
+        "object type it is given (eTrackObject: the active board). A board\n"
+        "tool aimed at a library can resolve another open board and report\n"
+        "success for work you never asked for.\n"
         "\n"
         f"Before concluding that this server cannot do something, {reach}\n"
         "with what you are trying to do"
-        + (',\nand backend="altium" (without it the dead ends of the other EDA\n'
-           "backends come back too)"
+        + (',\nand backend="altium" (or other backends\' dead ends come too)'
            if (backend or DEFAULT_BACKEND).strip().lower() == "altium" else "")
-        + ". It answers three separate things:\n"
-        "the tool and what it needs first, the tool you were probably\n"
-        "reaching for and why it acts on a different document, and the\n"
-        "short list of things that are genuinely impossible with the\n"
-        "reason. Use tool_catalog to search the surface by name or\n"
+        + ".\nIt names the tool and what it needs first, the tool you probably\n"
+        "meant and why it acts on another document, and what is impossible,\n"
+        "with the reason. tool_catalog searches the surface by name or\n"
         "category.\n"
         "\n"
+        + briefed
         + ui
-        + engine + items
+        + items
         + _UNITS
         + "\n"
         "A reply carrying \"update\" means a newer eda-agent is out. Tell\n"
@@ -333,29 +291,56 @@ def build_server_instructions(
 SERVER_INSTRUCTIONS = build_server_instructions(ACTIVE_TOOLSET, ACTIVE_BACKEND)
 
 
-def compact_text_blocks(blocks):
-    """Re-serialize JSON text blocks without the indentation.
+def _starts_to_serve(argv: list[str], as_main: bool) -> bool:
+    """Whether this process was started to serve MCP on stdio: as the
+    ``eda-agent`` command, ``python -m eda_agent`` or ``python -m
+    eda_agent.server``, with no subcommand or ``serve``."""
+    first = (argv[0] if argv else "").replace("\\", "/").lower()
+    name = first.rsplit("/", 1)[-1]
+    launched = (as_main or name in ("eda-agent", "eda-agent.exe", "eda-agent-script.py")
+                or first.endswith("eda_agent/__main__.py"))
+    if not launched:
+        return False
+    args = iter(argv[1:])
+    for arg in args:
+        if arg in ("--backend", "--toolset"):
+            next(args, None)
+            continue
+        if arg.startswith("-"):
+            continue
+        return arg == "serve"
+    return True
 
-    FastMCP writes a returned dict as JSON with indent=2, which is 40-65%
-    more characters than the same JSON compact. A client that reads the
-    text copy (rather than structuredContent) sends all of that padding to
-    the model on every call. Only text that parses as JSON is rewritten, so
-    the data is unchanged; anything else passes through as it was.
-    """
-    import json
-    out = []
-    for block in blocks:
-        text = getattr(block, "text", None)
-        if isinstance(text, str) and text[:1] in ("{", "["):
-            try:
-                compact = json.dumps(json.loads(text), separators=(",", ":"),
-                                     ensure_ascii=False)
-            except ValueError:
-                compact = None
-            if compact is not None and len(compact) < len(text):
-                block = block.model_copy(update={"text": compact})
-        out.append(block)
-    return out
+
+def _lists_path() -> Optional[Path]:
+    """Where a server keeps its tool, prompt and resource lists for the
+    next one to answer with (early.py)."""
+    try:
+        return (Path(get_config().workspace_dir) / "cache"
+                / f"lists-{ACTIVE_BACKEND}-{ACTIVE_TOOLSET.strip().lower()}.json")
+    except Exception:  # noqa: BLE001 - then the session answers them
+        return None
+
+
+# A server started to serve answers the client's initialize request here,
+# before the MCP library is loaded (early.py): loading it took 15 to 35
+# seconds on a busy machine, longer than a client waits for the answer.
+_SERVING = _starts_to_serve(sys.argv, __name__ == "__main__")
+if _SERVING:
+    from . import early
+    if early.should_answer(sys.argv):
+        from . import __version__
+        from .stdin_handle import private_stdin
+        _client_in = private_stdin()
+        early.answer(_client_in, sys.stdout.buffer,
+                     name=f"eda-agent-{ACTIVE_BACKEND}", version=__version__,
+                     instructions=SERVER_INSTRUCTIONS)
+        early.relay(_client_in, sys.stdout.buffer, lists_path=_lists_path(),
+                    key_parts=(__version__, ACTIVE_BACKEND, ACTIVE_TOOLSET))
+
+
+def _compact_json(body):
+    return json.dumps(body, separators=(",", ":"), ensure_ascii=False)
 
 
 def add_update_notice(result, news):
@@ -379,11 +364,11 @@ def add_update_notice(result, news):
                 body = None
             if isinstance(body, dict):
                 body.setdefault("update", news)
-                block = block.model_copy(update={"text": json.dumps(body)})
+                block = block.model_copy(update={"text": _compact_json(body)})
                 placed = True
         out.append(block)
     if not placed:
-        out.append(TextContent(type="text", text=json.dumps({"update": news})))
+        out.append(TextContent(type="text", text=_compact_json({"update": news})))
     return (out, structured) if isinstance(result, tuple) else out
 
 
@@ -464,6 +449,107 @@ def _whole_params(server, name: str) -> set:
     return whole
 
 
+def _text_as_values(server, name: str, args):
+    """``args`` with a list, an object or a number that was given as its
+    JSON text read into the value, where ``name`` takes one.
+
+    The server's own argument check reads such text (a client often sends
+    a list as its JSON text, and "5" becomes 5.0 for a float), but only
+    after the lengths were converted. A pad list given as text in a mil
+    session reached a millimetre tool as it was, and the reply was
+    converted back: every number 39.37 times too large, and a 3D model
+    reported as "of another package". Text an argument takes as text (a
+    ``str``) is left alone.
+    """
+    import inspect
+    import json
+    import re
+    fn = _tool_fn(server, name)
+    if fn is None or not isinstance(args, dict):
+        return args
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return args
+    out = None
+    for key, value in args.items():
+        p = params.get(key)
+        if p is None or not isinstance(value, str):
+            continue
+        hint = p.annotation if isinstance(p.annotation, str) else repr(p.annotation)
+        holds = re.search(r"list|dict|tuple|Sequence|Mapping|Any", hint)
+        if re.search(r"\bstr\b", hint) and not holds:
+            continue
+        try:
+            read = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(read, bool) or read is None or isinstance(read, str):
+            continue
+        if isinstance(read, (int, float)) and (
+                holds or not re.search(r"\b(float|int)\b", hint)):
+            continue
+        if out is None:
+            out = dict(args)
+        out[key] = read
+    return args if out is None else out
+
+
+#: Beside any tool's own arguments: the document (and project) the call is
+#: about, by full path. Altium's Ensure puts it in front, inside its
+#: project, before the tool runs, or refuses and nothing runs (#428, #491).
+TARGET_KEYS = ("target_document", "target_project")
+
+
+def _take_target(name: str, arguments: dict) -> tuple[dict, Optional[dict]]:
+    """The call's arguments without ``target_document`` / ``target_project``,
+    and the target they named (None when they named none). tool_invoke's
+    may be given in its own arguments or in the tool's."""
+    from .bridge.path_spelling import backslashed
+
+    def take(args: dict) -> tuple[dict, dict]:
+        found = {}
+        for key in TARGET_KEYS:
+            value = args.get(key)
+            if value is None or value == "":
+                continue
+            if not isinstance(value, str):
+                raise ValueError(f"{key} is a full path, not {type(value).__name__}")
+            found[key] = backslashed(value.strip())
+        if not any(k in args for k in TARGET_KEYS):
+            return args, found
+        return {k: v for k, v in args.items() if k not in TARGET_KEYS}, found
+
+    if not isinstance(arguments, dict):
+        return arguments, None
+    arguments, target = take(arguments)
+    inner = arguments.get("arguments") if name == "tool_invoke" else None
+    if isinstance(inner, dict):
+        inner, also = take(inner)
+        for key, value in also.items():
+            if target.get(key, value) != value:
+                raise ValueError(f"{key} is named twice, as {target[key]} and {value}")
+            target[key] = value
+        arguments = {**arguments, "arguments": inner}
+    if target and str(ACTIVE_BACKEND).strip().lower() not in ("altium", "both"):
+        raise ValueError(", ".join(target) + " names an Altium document; "
+                         f"this server runs the {ACTIVE_BACKEND} backend")
+    return arguments, (target or None)
+
+
+async def _ensure_target(target: dict) -> None:
+    """Have Altium put the call's target in front, or raise its refusal
+    with the code, before the tool's first command."""
+    from .bridge.altium_bridge import get_bridge
+    from .bridge.exceptions import AltiumError
+    try:
+        await get_bridge().ensure_target_async(
+            target.get("target_document", ""), target.get("target_project", ""))
+    except AltiumError as exc:
+        code = getattr(exc, "code", "") or "TARGET_FAILED"
+        raise ValueError(f"{code}: {exc}") from exc
+
+
 def _lengths_in(server, name: str, arguments: dict):
     """The call's arguments as the tool takes them, and how to read its
     reply: ``(arguments, plan)``. A tool run through another (tool_invoke,
@@ -471,18 +557,24 @@ def _lengths_in(server, name: str, arguments: dict):
     from . import lengths
     from .tools.folds import FOLDS, _BUILT
     arguments, unit = lengths.call_unit(arguments)
+    # tool_invoke's arguments, a family tool's args, a list of items.
+    arguments = _text_as_values(server, name, arguments)
 
     def one(tool: str, args: dict) -> dict:
         params = _tool_params(server, tool)
         if params is None or not isinstance(args, dict):
             return args
+        args = _text_as_values(server, tool, args)
         bad = lengths.unknown_unit_names(args, params)
         if bad:
             raise ValueError(f"{tool} takes no {', '.join(bad)}")
         bad = [] if _takes_any(server, tool) else _unknown_names(args, params)
         if bad:
+            where = (f". {lengths.OVERRIDE} goes beside the call's own arguments: "
+                     f"with tool_invoke beside name, not inside arguments"
+                     if lengths.OVERRIDE in bad else "")
             raise ValueError(f"{tool} takes no argument {', '.join(bad)}; "
-                             f"it takes {_takes_line(params)}")
+                             f"it takes {_takes_line(params)}{where}")
         # A list given as a file is read here, so its lengths are
         # converted like the same list given inline.
         key = lengths.FILE_LISTS.get(tool)
@@ -551,12 +643,11 @@ def _reply_lengths(body, plan):
     return body
 
 
-def _lengths_out(result, plan):
-    """The tool's result with its lengths in the call's unit: the
-    structured copy and the JSON text copy alike."""
-    import json
+def _format_result(result, plan):
+    """Convert lengths and compact FastMCP's indented text in one pass."""
     blocks, structured = (result if isinstance(result, tuple) else (result, None))
-    if isinstance(structured, dict):
+    original = structured
+    if plan is not None and isinstance(structured, dict):
         if set(structured) == {"result"}:
             structured = {"result": _reply_lengths(structured["result"], plan)}
         else:
@@ -566,16 +657,94 @@ def _lengths_out(result, plan):
         for block in blocks:
             text = getattr(block, "text", None)
             if isinstance(text, str) and text[:1] in ("{", "["):
-                try:
-                    body = json.loads(text)
-                except ValueError:
-                    body = None
-                if body is not None:
-                    block = block.model_copy(update={
-                        "text": json.dumps(_reply_lengths(body, plan), ensure_ascii=False)})
+                # A normal dict reply has two identical copies. Compare
+                # against FastMCP's serialization before reusing the unit
+                # conversion: wrapped lists and custom text can differ.
+                if (len(blocks) == 1 and isinstance(original, dict)
+                        and original.keys() != {"result"}
+                        and text == _JSON.dump_json(original, indent=2).decode()):
+                    compact = _JSON.dump_json(structured).decode()
+                else:
+                    try:
+                        body = json.loads(text)
+                    except ValueError:
+                        out.append(block)
+                        continue
+                    if plan is not None:
+                        body = _reply_lengths(body, plan)
+                    compact = _compact_json(body)
+                if plan is not None or len(compact) < len(text):
+                    block = block.model_copy(update={"text": compact})
             out.append(block)
         blocks = out
     return (blocks, structured) if isinstance(result, tuple) else blocks
+
+
+class _FirstLine:
+    """A text stream that yields ``first`` and then the lines of ``rest``."""
+
+    def __init__(self, first: str, rest) -> None:
+        self._first, self._rest = first, rest
+
+    def __aiter__(self):
+        return self._lines()
+
+    async def _lines(self):
+        yield self._first
+        async for line in self._rest:
+            yield line
+
+
+class _DropEarlyAnswer:
+    """The session's output, less its answer to the copied initialize,
+    written to the binary stream ``out``."""
+
+    def __init__(self, out) -> None:
+        self._out = out
+
+    async def write(self, text: str):
+        import anyio
+
+        from . import early
+        if early.drops(text.rstrip("\n")):
+            return len(text)
+        # Under the lock the relay answers with (early.write_line).
+        await anyio.to_thread.run_sync(early.write_line, self._out,
+                                       text.encode("utf-8"))
+        return len(text)
+
+    async def flush(self) -> None:
+        pass
+
+
+def _drop_answers_to_cancelled_requests() -> None:
+    """A call the client cancels just as it finishes is answered twice:
+    the cancel sends its error reply, then the finished call its own,
+    which the MCP library refuses with an AssertionError that stops the
+    whole server. The second answer is dropped instead; any other
+    request answered twice still raises."""
+    from mcp.shared.session import RequestResponder
+
+    respond = RequestResponder.respond
+    if getattr(respond, "_drops_after_cancel", False):
+        return
+
+    async def respond_unless_cancelled(self, response):
+        if self._completed and self.cancelled:
+            logging.getLogger("eda_agent").info(
+                "request %s was cancelled; its late answer is dropped",
+                self.request_id)
+            return
+        await respond(self, response)
+
+    respond_unless_cancelled._drops_after_cancel = True
+    RequestResponder.respond = respond_unless_cancelled
+
+
+from mcp.server.fastmcp import FastMCP  # noqa: E402
+from pydantic import TypeAdapter  # noqa: E402
+
+_JSON = TypeAdapter(Any)
 
 
 class _CompactFastMCP(FastMCP):
@@ -583,9 +752,8 @@ class _CompactFastMCP(FastMCP):
     a newer eda-agent on the first reply after it is found; requests are
     read from a private copy of standard input (stdin_handle.py).
 
-    structuredContent is left as FastMCP builds it apart from that news:
-    Claude Code reads that copy, and only the text copy carried the
-    indentation.
+    Both copies carry the session's length units and update notices.
+    Only the text copy needs whitespace removed.
     """
 
     async def run_stdio_async(self) -> None:
@@ -594,23 +762,62 @@ class _CompactFastMCP(FastMCP):
         import anyio
         from mcp.server.stdio import stdio_server
 
+        from . import early
         from .stdin_handle import private_stdin
 
-        stdin = anyio.wrap_file(TextIOWrapper(private_stdin(), encoding="utf-8",
-                                              errors="replace"))
-        async with stdio_server(stdin=stdin) as (read_stream, write_stream):
+        _drop_answers_to_cancelled_requests()
+        raw = early.state.stdin or private_stdin()
+        stdin = anyio.wrap_file(TextIOWrapper(raw, encoding="utf-8", errors="replace"))
+        stdout = None
+        if early.state.out is not None:
+            # The client was answered before the library loaded (early.py):
+            # the session's answer to its copy of initialize is dropped.
+            stdout = _DropEarlyAnswer(early.state.out)
+        if early.state.first is not None:
+            stdin = _FirstLine(early.state.first.decode("utf-8", "replace"), stdin)
+        async with stdio_server(stdin=stdin, stdout=stdout) as (read_stream, write_stream):
             await self._mcp_server.run(read_stream, write_stream,
                                        self._mcp_server.create_initialization_options())
 
+    # Until the tools are registered (_register_tools), everything that
+    # reads them waits; the handshake does not.
+    async def list_tools(self):
+        await _tools_ready()
+        return await super().list_tools()
+
+    async def list_prompts(self):
+        await _tools_ready()
+        return await super().list_prompts()
+
+    async def get_prompt(self, name, arguments=None):
+        await _tools_ready()
+        return await super().get_prompt(name, arguments)
+
+    async def list_resources(self):
+        await _tools_ready()
+        return await super().list_resources()
+
+    async def list_resource_templates(self):
+        await _tools_ready()
+        return await super().list_resource_templates()
+
+    async def read_resource(self, uri):
+        await _tools_ready()
+        return await super().read_resource(uri)
+
     async def call_tool(self, name, arguments):
+        await _tools_ready()
         logger.info("Tool call: %s", name)
         # Lengths are given and returned in the session's unit; the tools
         # work in their own (lengths.py). Only the outermost call converts:
         # tool_invoke and the family tools call others through here.
         from . import lengths
+        target = None
         if lengths.inside():
             plan = None
         else:
+            # A document named beside the arguments is put in front first.
+            arguments, target = _take_target(name, arguments or {})
             arguments, plan = _lengths_in(self, name, arguments or {})
         # Its commands to Altium take one turn together (Main.pas
         # ScanForRequestFile), and the turn passes on when it returns.
@@ -621,6 +828,8 @@ class _CompactFastMCP(FastMCP):
         token = lengths.enter()
         try:
             with tool_call(name):
+                if target:
+                    await _ensure_target(target)
                 result = await super().call_tool(name, arguments)
         except BaseException:
             if outermost:
@@ -628,8 +837,7 @@ class _CompactFastMCP(FastMCP):
             raise
         finally:
             lengths.leave(token)
-        if plan is not None:
-            result = _lengths_out(result, plan)
+        result = _format_result(result, plan)
         try:
             from . import updates
             news = updates.notice_once()
@@ -637,10 +845,6 @@ class _CompactFastMCP(FastMCP):
             news = None
         if news:
             result = add_update_notice(result, news)
-        if isinstance(result, tuple):
-            result = (compact_text_blocks(result[0]), result[1])
-        elif isinstance(result, list):
-            result = compact_text_blocks(result)
         if outermost:
             _count_usage(name, given, result, time.monotonic() - started)
         return result
@@ -670,10 +874,131 @@ mcp = _CompactFastMCP(
     f"eda-agent-{ACTIVE_BACKEND.strip().lower() or DEFAULT_BACKEND}",
     instructions=SERVER_INSTRUCTIONS,
 )
+# Reported as eda-agent's version, as the early answer reports it.
+from . import __version__ as _VERSION  # noqa: E402
+mcp._mcp_server.version = _VERSION
 
-# Register only the selected backend's tools. Returns the normalised name
-# (an unrecognised value falls back to the default).
-ACTIVE_BACKEND = register_backend(mcp, ACTIVE_BACKEND, ACTIVE_TOOLSET)
+
+def _with_list_changes(create):
+    """The session says the tool list can change: a server whose tools
+    differ from the lists answered for it says so (_save_lists)."""
+    from mcp.server.lowlevel.server import NotificationOptions
+
+    def options(notification_options=None, experimental_capabilities=None):
+        return create(notification_options or NotificationOptions(tools_changed=True),
+                      experimental_capabilities or {})
+    return options
+
+
+mcp._mcp_server.create_initialization_options = _with_list_changes(
+    mcp._mcp_server.create_initialization_options)
+
+# Registering the tools takes tens of seconds (a pydantic model and a JSON
+# schema for each of several hundred tools), and an MCP client gives a
+# server about 30 seconds to answer its first message. A server started to
+# serve therefore answers first and registers in the background
+# (serve_mcp); the tool list, tool calls and prompts wait until it is done
+# (_CompactFastMCP). Imported for anything else, tests included, it
+# registers here, so ``mcp`` holds every tool once the import returns.
+_TOOLS_READY = threading.Event()
+_TOOLS_FAILED: list[str] = []
+_REGISTERING = threading.Lock()
+
+
+def _register_tools() -> None:
+    """Register the selected backend's tools on ``mcp``, once."""
+    global ACTIVE_BACKEND
+    with _REGISTERING:
+        if _TOOLS_READY.is_set():
+            return
+        try:
+            # The normalised name: an unrecognised value falls back to the
+            # default.
+            ACTIVE_BACKEND = register_backend(mcp, ACTIVE_BACKEND, ACTIVE_TOOLSET)
+        except BaseException as exc:  # noqa: BLE001 - told to every caller
+            logger.exception("The tools failed to register")
+            _TOOLS_FAILED.append(f"{type(exc).__name__}: {exc}")
+        finally:
+            _TOOLS_READY.set()
+
+
+async def _list_results() -> dict:
+    """The four lists as the session answers them."""
+    from mcp import types
+
+    server = mcp._mcp_server
+    requests = {
+        "tools/list": types.ListToolsRequest(method="tools/list"),
+        "prompts/list": types.ListPromptsRequest(method="prompts/list"),
+        "resources/list": types.ListResourcesRequest(method="resources/list"),
+        "resources/templates/list": types.ListResourceTemplatesRequest(
+            method="resources/templates/list"),
+    }
+    results = {}
+    for method, request in requests.items():
+        handler = server.request_handlers.get(type(request))
+        if handler is None:
+            continue
+        reply = await handler(request)
+        results[method] = reply.root.model_dump(by_alias=True, mode="json",
+                                                exclude_none=True)
+    return results
+
+
+def _save_lists() -> None:
+    """Keep the lists for the next server (early.py), and tell the client
+    when one it was answered with from the saved lists has changed."""
+    from . import __version__, early
+    import anyio
+
+    path = _lists_path()
+    if path is None or _TOOLS_FAILED:
+        return
+    results = anyio.run(_list_results)
+    try:
+        early.save_lists(path, early.lists_key(__version__, ACTIVE_BACKEND, ACTIVE_TOOLSET),
+                         results)
+    except OSError as exc:
+        # Another server is reading them; the client is still told below.
+        logger.info("Could not keep the tool lists for the next server: %s", exc)
+    notices = {"tools/list": "notifications/tools/list_changed",
+               "prompts/list": "notifications/prompts/list_changed",
+               "resources/list": "notifications/resources/list_changed",
+               "resources/templates/list": "notifications/resources/list_changed"}
+    sent = set()
+    for method, given in list(early.state.served.items()):
+        notice = notices[method]
+        if results.get(method) != given and notice not in sent and early.state.out:
+            sent.add(notice)
+            logger.info("The %s given from the saved lists changed; telling the client", method)
+            early.write_line(early.state.out, json.dumps(
+                {"jsonrpc": "2.0", "method": notice}).encode("utf-8") + b"\n")
+
+
+def _register_and_save_lists() -> None:
+    _register_tools()
+    try:
+        _save_lists()
+    except Exception:  # noqa: BLE001 - the next server answers from its own
+        logger.exception("Could not keep the tool lists for the next server")
+
+
+def wait_for_tools(timeout: Optional[float] = None) -> bool:
+    """Whether the tools are registered, waiting up to ``timeout`` seconds."""
+    return _TOOLS_READY.wait(timeout)
+
+
+async def _tools_ready() -> None:
+    if not _TOOLS_READY.is_set():
+        import anyio
+        await anyio.to_thread.run_sync(_TOOLS_READY.wait)
+    if _TOOLS_FAILED:
+        raise RuntimeError(f"eda-agent's tools failed to register: {_TOOLS_FAILED[0]}. "
+                           "The server log has the traceback.")
+
+
+if not _SERVING:
+    _register_tools()
 
 
 def _probe_port_owner(host: str, port: int) -> Optional[int]:
@@ -842,6 +1167,11 @@ def serve_mcp(no_dashboard: bool = False) -> int:
         print(launch_guard.refusal(launcher), file=sys.stderr, flush=True)
         return 2
 
+    # The tools register while the client is answered (see _register_tools).
+    if not _TOOLS_READY.is_set():
+        threading.Thread(target=_register_and_save_lists, name="register-tools",
+                         daemon=True).start()
+
     setup_logging()
     logger.info("Starting EDA Agent MCP Server")
 
@@ -855,39 +1185,59 @@ def serve_mcp(no_dashboard: bool = False) -> int:
     threading.Thread(target=housekeeping.run, args=(config.workspace_dir,),
                      name="workspace-housekeeping", daemon=True).start()
 
-    # The first 3D model would otherwise wait on a cold CadQuery import.
-    from .design.models3d import warm_cadquery
-    warm_cadquery()
-
     # Record this server and warn (stderr only) about others on the same
     # workspace. Never refuses and never stops anything: several sessions
     # at once are allowed. app_ping and app_get_status repeat the warning.
-    from . import server_registry, updates
+    from . import server_registry
     server_registry.register(config.workspace_dir)
-    # Once a day at most, in the background, while the server runs: a newer
-    # eda-agent is then reported on the next tool reply and by app_ping and
-    # app_context, never installed unasked.
-    updates.start_background_check()
-    # Altium never runs the panel's own wheel events, so the server scrolls
-    # the Config tab while the cursor is over it.
-    from .ui import panel_wheel
-    panel_wheel.start()
-    duplicate = server_registry.duplicate_warning(
-        server_registry.others(config.workspace_dir))
-    if duplicate:
-        logger.warning("%s", duplicate)
 
-    # Auto-launch the web dashboard in-process. Skip for headless / strict
-    # MCP clients that can't tolerate dashboard side-effects.
-    if no_dashboard or _dashboard_disabled_via_env():
-        logger.info("headless mode -- dashboard not started")
-        dash = None
-    else:
-        dash = _spawn_dashboard_background(host="127.0.0.1", port=8766)
+    # Everything else a server sets up beside its tools runs off the main
+    # thread, so the client's first message is answered without waiting on
+    # it: the COM library the panel scroller loads, the dashboard's web
+    # server and the update check took seconds there on a busy machine,
+    # inside the 30 seconds a client gives a server to answer.
+    dash_holder: list = []
+    headless = no_dashboard or _dashboard_disabled_via_env()
+    if headless and str(ACTIVE_BACKEND).strip().lower() in ("altium", "both"):
+        # The dashboard opens the pages the status window's Help and Sponsor
+        # buttons ask for; without one this server does, from its start.
+        from .web import links
+        links.start(config.workspace_dir)
 
+    def start_extras() -> None:
+        try:
+            # The first 3D model would otherwise wait on a cold CadQuery import.
+            from .design.models3d import warm_cadquery
+            warm_cadquery()
+            # Once a day at most, while the server runs: a newer eda-agent is
+            # then reported on the next tool reply and by app_ping and
+            # app_context, never installed unasked.
+            from . import updates
+            updates.start_background_check()
+            # Altium never runs the panel's own wheel events, so the server
+            # scrolls the Config tab while the cursor is over it.
+            from .ui import panel_wheel
+            panel_wheel.start()
+            duplicate = server_registry.duplicate_warning(
+                server_registry.others(config.workspace_dir))
+            if duplicate:
+                logger.warning("%s", duplicate)
+            # The web dashboard, in-process. Skipped for headless / strict
+            # MCP clients that can't tolerate dashboard side-effects.
+            if headless:
+                logger.info("headless mode -- dashboard not started")
+            else:
+                dash_holder.append(_spawn_dashboard_background(host="127.0.0.1", port=8766))
+        except Exception:  # noqa: BLE001 - none of these is needed to serve
+            logger.exception("A startup step beside the tools failed")
+
+    threading.Thread(target=start_extras, name="startup-extras", daemon=True).start()
+
+    code = 0
     try:
-        mcp.run(transport="stdio")
+        code = _run_stdio(lambda: mcp.run(transport="stdio"))
     finally:
+        dash = dash_holder[0] if dash_holder else None
         # Shut down the in-process Werkzeug server so the process can
         # actually exit. Werkzeug's request-handler threads aren't
         # daemonic, so without this they keep the process alive past
@@ -904,8 +1254,55 @@ def serve_mcp(no_dashboard: bool = False) -> int:
         # removed by the next server that reads the folder.
         server_registry.unregister(config.workspace_dir)
         import os as _os
-        _os._exit(0)
+        _os._exit(code)
+    return code
+
+
+def _run_stdio(run) -> int:
+    """Run the MCP loop and say what ended it: 0 when the client closed the
+    connection, 1 with the error on stderr and in the server log when the
+    loop raised.
+
+    serve_mcp leaves through os._exit, which prints no traceback. An error
+    in the loop therefore ended the server with exit code 0 and not a
+    word, and to the client a server that had died looked like one that
+    was slow to start.
+    """
+    try:
+        run()
+    except Exception:
+        logger.exception("The MCP server stopped on an error")
+        try:
+            sys.stderr.flush()
+        except Exception:  # stderr closed with the client: nothing to flush
+            pass
+        return 1
     return 0
+
+
+def _start_again(command: list[str]) -> int:
+    """Run the server again with the environment as it now is, keeping the
+    client's connection.
+
+    On Windows os.execv does not replace the process: it starts a new one
+    and ends this one. An MCP client holds the pipes of the process it
+    started, so its connection ended there, and the new server read a
+    closed input and left without a word; the client waited out its whole
+    connect limit. There the new server runs as a child on this process's
+    own stdin and stdout, and this one stays until it ends and passes its
+    exit code on. Elsewhere execv replaces the process and the pipes stay.
+    """
+    if os.name != "nt":
+        os.execv(command[0], command)
+    import subprocess
+
+    from .noconsole import no_window
+    try:
+        # No stdin, stdout or stderr given: the child reads and writes the
+        # client's own pipes.
+        return subprocess.call(command, **no_window())
+    except KeyboardInterrupt:
+        return 130
 
 
 def main() -> int:
@@ -1185,15 +1582,16 @@ def main() -> int:
         if needs_toolset:
             os.environ["EDA_AGENT_TOOLSET"] = requested_toolset
         os.environ["_EDA_AGENT_BACKEND_REEXEC"] = "1"
-        os.execv(sys.executable,
-                 [sys.executable, "-m", "eda_agent.server", *sys.argv[1:]])
+        return _start_again([sys.executable, "-m", "eda_agent.server",
+                             *sys.argv[1:]])
 
     if (args.command is None or args.command == "serve") \
             and os.environ.get("EDA_AGENT_RELOAD") == "1":
         # Development: a proxy runs the server as a child and restarts it
         # when the source changes, so the client never reconnects.
+        from . import early
         from .devproxy import main as reload_main
-        return reload_main(sys.argv[1:])
+        return reload_main(sys.argv[1:], stdin=early.state.stdin)
 
     if args.command is None or args.command == "serve":
         # Honour the flag whether it was given at the top level

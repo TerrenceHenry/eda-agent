@@ -28,16 +28,23 @@ HELD_SCHEMATIC_EDIT = {"SchHeld", "SchHeldDoc", "SchHeldPath"}
 SESSION = {
     # Workspace, pump and polling configuration.
     "WorkspaceDir", "Running", "PollIntervalActiveMs", "PollIntervalIdleMs",
+    "PollIntervalWatchdogMs",
     "IdleThreshold", "AutoShutdownMs", "ConfiguredShutdownMs", "YieldIterations", "YieldEveryNActive",
     "PumpStopPath", "PumpIdleCount", "PumpLastActivityMs", "PumpInterval",
     "PumpInTick", "PumpFinalised", "PumpQuitting", "PumpTicked",
+    "PumpWakeSeen", "PumpWakeMissed", "PumpWokenTick", "PumpLastStatsTick",
     # Config tab settings.
     "SavingOff", "ValueFormat", "ValueUnit", "EditsMode", "DeletingMode",
     "ClosingMode", "UiAutomationMode", "KeepInViewMode", "DialogMode", "UsageMode", "RoutingMode", "ChecksOff",
     "LengthUnits", "Basic3dMode", "AutorouterMode",
     # Save passes and the documents edited this session.
     "SaveAttempts", "LibsSkippedClean", "SkippedLibNames", "EditedDocs",
-    "RunOutJobsOpened", "SavePassSeen", "SaveScope", "CleanLeftAlone",
+    # The record of unsaved documents by full path, kept across requests
+    # and in its journal (EdPending is emptied around each command by the
+    # dispatcher itself).
+    "EdRecord", "EdPending", "EdNoteSerial", "EdSeq", "EdJournalFailed",
+    "EdQuiet",
+    "RemovedProjectDocs", "RunOutJobsOpened", "SavePassSeen", "SaveScope", "CleanLeftAlone",
     # Caches and counters kept across requests.
     "LastCompileTick", "LastCompiledProject", "WriteSerial", "CompiledAtSerial",
     "CommandSerial", "LoopStartTick", "DocOwners", "CastErrorCount",
@@ -52,7 +59,11 @@ SESSION = {
     "SlotSession", "SlotStartTick", "QueueNoteTick",
     # The tool call holding the turn, and when its last command finished.
     "HoldCall", "HoldStartTick", "LastDoneTick", "JustPicked",
+    # Requests already run whose file could not be deleted yet.
+    "StuckRequests",
     # Dashboard.
+    "AltiumUiLanguage", "CurrentUiLanguage", "LanguageMode", "LastNoticeText",
+    "CopyCommandDone",
     "HidePingsFlag", "OnlySlowFlag", "AlwaysOnTopFlag", "PausedFlag",
     "RenewRequested", "SpinnerFrame", "InFlightCommand", "InFlightStartMs",
     "InFlightActive", "FilterText", "PerfNames", "PerfCountStrs",

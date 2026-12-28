@@ -26,8 +26,11 @@ a hostile network and binds to 127.0.0.1 unless told otherwise.
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import logging
 import os
+import select
 import socket
 import threading
 import time
@@ -46,6 +49,7 @@ from eda_agent.bridge.websocket import (
 )
 
 __all__ = [
+    "EasyEdaAmbiguousEditorError",
     "EasyEdaBridge",
     "EasyEdaNotReachableError",
     "get_easyeda_bridge",
@@ -68,6 +72,27 @@ PORT_RANGE_END = 49629
 _DEFAULT_TIMEOUT = 30.0
 
 
+#: Where EasyEDA Pro itself runs, as its connections name it in Origin:
+#: the web editors, and the desktop client, whose pages are served from
+#: the made-up host "client". A browser sends Origin with every WebSocket
+#: handshake and applies no same-origin rule to it, so this list is what
+#: keeps any other page from connecting as an editor.
+EDITOR_ORIGINS = frozenset({
+    "https://pro.easyeda.com",
+    "https://pro.lceda.cn",
+    "https://client",
+})
+
+#: Names a local client may use for this server. Any other name in Host is
+#: a public one pointed at this machine.
+_LOOPBACK_NAMES = frozenset({"localhost", ""})
+
+#: Refused origins kept for status().
+_REFUSED_KEPT = 5
+
+logger = logging.getLogger(__name__)
+
+
 #: Returned by GET /health so a scanning client can tell this server
 #: apart from whatever else happens to be on the port.
 SERVICE_ID = "eda-agent-bridge"
@@ -87,6 +112,15 @@ class EasyEdaNotReachableError(RuntimeError):
     """
 
 
+class EasyEdaAmbiguousEditorError(EasyEdaNotReachableError):
+    """A save was refused because more than one page holds the document.
+
+    A subclass of the not-reachable error on purpose: nothing was sent,
+    and every caller already reports that error as data rather than
+    raising it, so the refusal reaches the user as a sentence.
+    """
+
+
 def _host() -> str:
     return os.environ.get("EDA_AGENT_EASYEDA_HOST", "").strip() or _DEFAULT_HOST
 
@@ -99,6 +133,45 @@ def _port() -> int:
         return int(raw)
     except ValueError:
         return _DEFAULT_PORT
+
+
+def _origin_allowed(origin: Optional[str], host: str) -> bool:
+    """Is this an EasyEDA editor's Origin, this server's own, or none?
+
+    Its own, the address in Host: the desktop client passes its pages'
+    http requests on itself and writes the address asked for into Origin.
+    No page has that origin, because this server serves none, and a public
+    name pointed here is refused by its Host.
+
+    None is allowed: only a browser sends Origin, and a program on this
+    computer that is not one could send any value it liked.
+    EDA_AGENT_EASYEDA_ORIGINS adds origins, separated by commas, for an
+    EasyEDA served from somewhere else.
+    """
+    if origin is None:
+        return True
+    extra = os.environ.get("EDA_AGENT_EASYEDA_ORIGINS", "").split(",")
+    allowed = EDITOR_ORIGINS | {
+        e.strip().rstrip("/").lower() for e in extra if e.strip()}
+    origin = origin.strip().lower()
+    return origin in allowed or origin == f"http://{host.strip().lower()}"
+
+
+def _host_allowed(header: str) -> bool:
+    """Is this server addressed by a loopback name, an address, or the
+    name it was told to listen on?"""
+    value = header.strip().lower()
+    if value.startswith("["):
+        name = value[1:].split("]", 1)[0]
+    else:
+        name = value.split(":", 1)[0]
+    if name in _LOOPBACK_NAMES or name == _host().lower():
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
 
 
 class EasyEdaBridge:
@@ -157,6 +230,11 @@ class EasyEdaBridge:
         # OWN frame buffer: they interleave on the wire, and a shared
         # buffer would hand one editor's half-frame to the other.
         self._conns: "dict[socket.socket, dict[str, Any]]" = {}
+        #: Sockets a command is waiting on right now. The dead-socket
+        #: check peeks at a socket's receive queue, and doing that while
+        #: another thread is reading from it could steal the reader's
+        #: data or block on it, so a busy socket is left alone.
+        self._busy: "set[socket.socket]" = set()
 
         #: Extension build id -> when this process first saw it. The id
         #: is a content hash and carries no ordering, so first-seen is
@@ -166,6 +244,9 @@ class EasyEdaBridge:
         #: than discarded: "your editor was running three builds" is the
         #: explanation for a fix that looked like it did not work.
         self._retired_builds: "set[str]" = set()
+        #: The last origins refused, newest last. An editor served from
+        #: somewhere this list does not know looks like no editor at all.
+        self._refused_origins: "list[str]" = []
 
     # ---- lifecycle ---------------------------------------------------
 
@@ -310,6 +391,13 @@ class EasyEdaBridge:
         # the Connection header says. Testing the wrong one classified
         # every real handshake as a health probe.
         lowered = {k.lower(): v.lower() for k, v in headers.items()}
+        origin, host = lowered.get("origin"), lowered.get("host", "")
+        known_host = _host_allowed(host)
+        if not known_host or not _origin_allowed(origin, host):
+            self._note_refused(origin if known_host else f"host {host}")
+            conn.sendall(b"HTTP/1.1 403 Forbidden\r\n"
+                         b"Content-Length: 0\r\n\r\n")
+            raise _HealthProbe()
         if lowered.get("upgrade", "") != "websocket":
             if request_line.startswith("GET /health"):
                 # The connected builds are published here, not only in
@@ -339,10 +427,15 @@ class EasyEdaBridge:
                     "editor_connected": self.connected,
                     "editor_builds": builds,
                 }).encode("utf-8")
+                # Only the editor's own page may read the answer.
+                readable_by = (
+                    f"Access-Control-Allow-Origin: {origin}\r\n"
+                    if origin else "")
                 conn.sendall(
                     b"HTTP/1.1 200 OK\r\n"
                     b"Content-Type: application/json\r\n"
-                    b"Access-Control-Allow-Origin: *\r\n"
+                    b"Vary: Origin\r\n"
+                    + readable_by.encode("latin-1")
                     + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
                     + body)
                 raise _HealthProbe()
@@ -352,6 +445,25 @@ class EasyEdaBridge:
 
         conn.sendall(handshake_response(headers))
 
+    def _note_refused(self, who: Optional[str]) -> None:
+        name = str(who)[:100]
+        with self._lock:
+            if name in self._refused_origins:
+                self._refused_origins.remove(name)
+            else:
+                logger.warning("EasyEDA bridge refused a connection from %s",
+                               name)
+            self._refused_origins.append(name)
+            del self._refused_origins[:-_REFUSED_KEPT]
+
+    def _refused_note_locked(self) -> str:
+        if not self._refused_origins:
+            return ""
+        return (
+            f"Connections refused, not EasyEDA: "
+            f"{', '.join(self._refused_origins)}. If one is your EasyEDA, "
+            f"set EDA_AGENT_EASYEDA_ORIGINS to it and restart this server.")
+
     # ---- state -------------------------------------------------------
 
     @property
@@ -359,9 +471,44 @@ class EasyEdaBridge:
         with self._lock:
             return self._client is not None
 
+    def connected_builds(self, timeout: float = 2.0) -> list[Optional[str]]:
+        """One build per live socket, including unknowns and duplicates.
+
+        A build is fixed for the lifetime of an extension connection.
+        Probe only unseen peers, sharing one time budget. Avoid context
+        discovery here: it can retire the very build we want to report.
+        """
+        deadline = time.monotonic() + timeout
+        with self._lock:
+            self._evict_dead_locked()
+            pending = [sock for sock, info in self._conns.items()
+                       if "ping_build" not in info and not info.get("build")]
+        for sock in pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            with self._lock:
+                if sock not in self._conns or sock in self._busy:
+                    continue
+                self._busy.add(sock)
+            try:
+                self._exchange(sock, "system.ping", {}, remaining)
+            except (EasyEdaNotReachableError, OSError):
+                continue
+        with self._lock:
+            return [info.get("ping_build") or info.get("build") or None
+                    for info in self._conns.values()]
+
     def status(self) -> dict[str, Any]:
         with self._lock:
+            # Count only editors that are still there. A page the
+            # browser closed stays in the table until something notices,
+            # and a live session reported twenty "editors" of which most
+            # were sockets the browser had already shut.
+            self._evict_dead_locked()
+            refused = self._refused_note_locked()
             return {
+                **({"refused": refused} if refused else {}),
                 "listening": self._server is not None,
                 "host": _host(),
                 # The port actually bound, which is not the
@@ -396,6 +543,12 @@ class EasyEdaBridge:
                     {str(info["build"]) for info in self._conns.values()
                      if info.get("build")}),
                 "builds_retired": sorted(self._retired_builds),
+                # Which document each page has in front, where it said.
+                # Two pages on the same document is the state in which a
+                # save from one overwrites what was saved from the other.
+                "editor_documents": sorted(
+                    str(info.get("document_uuid") or "unreported")
+                    for info in self._conns.values()),
                 "connected_seconds": (
                     round(time.time() - self._connected_at, 1)
                     if self._connected_at else None),
@@ -415,14 +568,20 @@ class EasyEdaBridge:
         # trip to reach the same socket.
         namespace = command.split(".", 1)[0]
         if len(self._conns) > 1 and namespace in self._NAMESPACE_CONTEXT:
-            self._learn_contexts()
+            # A save is checked against FRESH answers, never the cached
+            # ones: the question is which pages hold the document now.
+            self._learn_contexts(force=command in self._SAVE_COMMANDS)
             with self._lock:
+                refusal = self._ambiguous_save_locked(command)
+                if refusal:
+                    raise EasyEdaAmbiguousEditorError(refusal)
                 chosen = self._select_locked(command)
                 if chosen is not None:
                     self._activate_locked(chosen)
 
         with self._lock:
             client = self._client
+            refused = self._refused_note_locked()
         if client is None:
             raise EasyEdaNotReachableError(
                 # The port actually BOUND, never the requested one. With
@@ -441,22 +600,39 @@ class EasyEdaBridge:
                 f"on, the editor never attempts a socket and nothing on "
                 f"this side can see the difference from an editor that "
                 f"is simply closed. Nothing was "
-                f"sent, so this is not evidence the command would fail.")
+                f"sent, so this is not evidence the command would fail."
+                + (f" {refused}" if refused else ""))
 
+        return self._exchange(client, command, params, timeout)
+
+    def _exchange(self, client: socket.socket, command: str,
+                  params: Optional[dict], timeout: float) -> dict[str, Any]:
         request_id = uuid.uuid4().hex
         message = json.dumps({
             "id": request_id, "command": command, "params": params or {},
         }).encode("utf-8")
 
+        with self._lock:
+            self._busy.add(client)
         try:
-            client.sendall(build_frame(message, opcode=OPCODE_TEXT))
-        except OSError as exc:
-            self._drop_client()
-            raise EasyEdaNotReachableError(
-                f"the editor connection dropped while sending: {exc}"
-            ) from exc
+            try:
+                client.sendall(build_frame(message, opcode=OPCODE_TEXT))
+            except OSError as exc:
+                self._drop_client(client)
+                raise EasyEdaNotReachableError(
+                    f"the editor connection dropped while sending: {exc}"
+                ) from exc
 
-        return self._await_reply(request_id, timeout, client)
+            reply = self._await_reply(request_id, timeout, client)
+            result = reply.get("result")
+            if command == "system.ping" and isinstance(result, dict):
+                with self._lock:
+                    if client in self._conns:
+                        self._conns[client]["ping_build"] = result.get("build") or None
+            return reply
+        finally:
+            with self._lock:
+                self._busy.discard(client)
 
     def _await_reply(self, request_id: str, timeout: float,
                      client: "Optional[socket.socket]" = None
@@ -486,13 +662,13 @@ class EasyEdaBridge:
             opcode, payload = frame
 
             if opcode == OPCODE_CLOSE:
-                self._drop_client()
+                self._drop_client(client)
                 raise EasyEdaNotReachableError("the editor closed the link")
             if opcode == OPCODE_PING:
                 try:
                     client.sendall(build_frame(payload, opcode=OPCODE_PONG))
                 except OSError:
-                    self._drop_client()
+                    self._drop_client(client)
                 continue
             if opcode != OPCODE_TEXT:
                 continue
@@ -531,11 +707,11 @@ class EasyEdaBridge:
         except socket.timeout:
             return None
         except OSError as exc:
-            self._drop_client()
+            self._drop_client(client)
             raise EasyEdaNotReachableError(
                 f"the editor connection dropped: {exc}") from exc
         if not chunk:
-            self._drop_client()
+            self._drop_client(client)
             raise EasyEdaNotReachableError("the editor closed the link")
         buffer.extend(chunk)
         return None
@@ -610,9 +786,89 @@ class EasyEdaBridge:
 
         A tab the user closed leaves a dead socket behind, and routing
         to it would refuse a command the OTHER editor could have run.
+
+        "Closed" has to include closed BY THE PEER. ``fileno() < 0``
+        only becomes true once this side calls close(), so a page the
+        browser shut stayed in the table indefinitely. Measured: twenty
+        "editors connected" in one session, the operating system showing
+        most of them in FIN_WAIT_2 on the browser's side, that is,
+        closed there and never closed here.
         """
-        for sock in [s for s in self._conns if s.fileno() < 0]:
+        for sock in [s for s in self._conns
+                     if s.fileno() < 0 or self._peer_closed_locked(s)]:
             self._conns.pop(sock, None)
+            if sock is self._client:
+                self._client = None
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if self._client is None and self._conns:
+            newest = max(self._conns.items(), key=lambda kv: kv[1]["at"])
+            self._activate_locked(newest[0])
+        elif not self._conns:
+            self._connected_at = None
+
+    def _peer_closed_locked(self, sock: socket.socket) -> bool:
+        """Whether the other end has closed this socket. Caller holds the lock.
+
+        Asked without consuming anything: select() says whether reading
+        would return at once, and a PEEK of one byte then distinguishes
+        data waiting (a live editor, left for the reader) from end of
+        stream (gone). A socket a command is waiting on is skipped, since
+        peeking there would race the reader.
+        """
+        if sock in self._busy or sock.fileno() < 0:
+            return False
+        try:
+            readable, _, errored = select.select([sock], [], [sock], 0)
+        except (OSError, ValueError):
+            return True
+        if errored:
+            return True
+        if not readable:
+            return False
+        try:
+            waiting = sock.recv(65536, socket.MSG_PEEK)
+        except (BlockingIOError, socket.timeout):
+            return False
+        except OSError:
+            return True
+        if waiting == b"":
+            return True
+        # A BROWSER DOES NOT JUST HANG UP. WebSocket.close() sends a
+        # close frame and then FIN, and nothing reads an idle socket,
+        # so the frame sits in front of the end of stream and a
+        # one-byte peek saw data: "live", forever. Measured: every
+        # extension re-attach left its old socket here in CLOSE_WAIT,
+        # and one editor was reported as twelve. A peer that has sent
+        # close sends nothing more (RFC 6455 5.5.1), so a close frame
+        # among the waiting bytes is as final as the end of stream.
+        return self._announces_close_locked(sock, waiting)
+
+    def _announces_close_locked(self, sock: socket.socket,
+                                waiting: bytes) -> bool:
+        """Whether the bytes not yet read include a whole close frame.
+
+        Parsed after what the reader already pulled off this socket, so
+        a frame split across the two is still found in step.
+        """
+        info = self._conns.get(sock)
+        data = bytes(info["buffer"]) if info is not None else b""
+        data += waiting
+        while data:
+            try:
+                parsed = parse_frame(data)
+            except FrameError:
+                # Not ours to judge: the reader reports it with context.
+                return False
+            if parsed is None:
+                return False
+            opcode, _, consumed = parsed
+            if opcode == OPCODE_CLOSE:
+                return True
+            data = data[consumed:]
+        return False
 
     #: Which document runtime a command namespace needs. Namespaces not
     #: listed here exist in every runtime (lib, proj, sys, system, dmt,
@@ -654,6 +910,49 @@ class EasyEdaBridge:
         "export.sch_bom": "schematic",
         "export.simulation_netlist": "schematic",
     }
+
+    #: Commands that write the open document back to EasyEDA's storage,
+    #: and the runtime each one runs in.
+    _SAVE_COMMANDS = {"pcb.save": "pcb", "sch.save": "schematic"}
+
+    def _ambiguous_save_locked(self, command: str) -> Optional[str]:
+        """Why a save must not go ahead, or None. Caller holds the lock.
+
+        WHAT THIS PREVENTS, measured. A stale page left over from an
+        earlier session held the same PCB as the user's own tab and was
+        the one routing picked. It never loaded the user's saves, so the
+        user drew a board outline and two copper areas, saved, and a save
+        sent through the bridge then wrote the stale page's copy over
+        theirs. Both saves succeeded; the user's work was gone.
+
+        So a save is refused when more than one connected page could be
+        holding the document it would write: two pages that report the
+        same document id, or any page that does not report one at all
+        (builds before 0.9.29), since that page cannot be ruled out. Pages
+        on DIFFERENT documents are no conflict. With a single connection
+        there is nothing to choose and nothing is checked.
+        """
+        wanted = self._SAVE_COMMANDS.get(command)
+        if wanted is None or len(self._conns) <= 1:
+            return None
+        holders = [info for info in self._conns.values()
+                   if info.get("context") == wanted]
+        if len(holders) <= 1:
+            return None
+        ids = [info.get("document_uuid") for info in holders]
+        known = [i for i in ids if i]
+        if len(known) == len(ids) and len(set(known)) == len(known):
+            return None
+        shown = ", ".join(sorted(i or "unreported" for i in ids))
+        builds = ", ".join(sorted({str(info.get("build") or "unknown")
+                                   for info in holders}))
+        return (
+            f"refusing to save: {len(holders)} connected EasyEDA pages "
+            f"have a {wanted} open (documents: {shown}; extension builds: "
+            f"{builds}), and a save from the wrong one overwrites what was "
+            f"saved from another. Close every EasyEDA tab but one, "
+            f"including any in other browser windows, reload that one, "
+            f"and save again. Nothing was sent.")
 
     def _select_locked(self, command: str) -> Optional[socket.socket]:
         """Pick the connection that can actually run this command.
@@ -703,17 +1002,19 @@ class EasyEdaBridge:
     #: measured which way EasyEDA actually behaves.
     _CONTEXT_TTL_SECONDS = 30.0
 
-    def _learn_contexts(self) -> None:
+    def _learn_contexts(self, force: bool = False) -> None:
         """Ask each connection which document it is, if we do not know.
 
         Lazily, and again once the last answer is older than the TTL.
+        ``force`` re-asks every connection regardless, for decisions that
+        must not rest on a cached answer.
         """
         with self._lock:
             self._evict_dead_locked()
             now = time.time()
             unknown = [
                 s for s, i in self._conns.items()
-                if i.get("context") is None
+                if force or i.get("context") is None
                 or now - i.get("context_at", 0.0) > self._CONTEXT_TTL_SECONDS
             ]
         for sock in unknown:
@@ -764,6 +1065,11 @@ class EasyEdaBridge:
                     self._conns[sock]["context"] = document or "unknown"
                     self._conns[sock]["context_at"] = time.time()
                     self._conns[sock]["ping_misses"] = 0
+                    # None, not "", when the page did not say: builds
+                    # before 0.9.29 do not report it, and "unknown" must
+                    # stay distinguishable from a real id.
+                    self._conns[sock]["document_uuid"] = (
+                        str(result.get("document_uuid") or "") or None)
                     # Which BUILD answered. Re-importing the extension
                     # leaves the previous instance running with its
                     # socket open, so the editor can hold several at
@@ -772,8 +1078,13 @@ class EasyEdaBridge:
                     if build:
                         self._note_build_locked(sock, build)
 
-    def _drop_client(self) -> None:
+    def _drop_client(self, client: Optional[socket.socket] = None) -> None:
         with self._lock:
+            # A failed diagnostic on a peer must not drop the active editor.
+            if client is not None and client is not self._client:
+                self._conns.pop(client, None)
+                client.close()
+                return
             if self._client is not None:
                 try:
                     self._client.close()

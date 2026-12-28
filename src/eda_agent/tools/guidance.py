@@ -37,7 +37,15 @@ from ..preferences import checks_guide
 
 #: Document kinds a recipe can apply to. ``any`` means it does not turn
 #: on which document is in front.
-DOCUMENT_KINDS = ("library", "board", "schematic", "project", "any")
+DOCUMENT_KINDS = ("library", "pcblib", "schlib", "board", "schematic", "project",
+                  "outjob", "any")
+
+#: The recipe kinds a question about one kind is answered from: a recipe
+#: for either library answers ``library``, and one for ``library`` answers
+#: a question about either.
+_RECIPE_KINDS = {"library": ("library", "pcblib", "schlib"),
+                 "pcblib": ("library", "pcblib"),
+                 "schlib": ("library", "schlib")}
 
 
 #: Each recipe: what you are trying to do, the tools that do it, and the
@@ -71,6 +79,22 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "note": checks_guide(),
     },
     {
+        "task": "Match schematic and PCB components by UID",
+        "keywords": ("componentlinking",),
+        "when": (("componentlinking",), ("schematic", "pcb", "match")),
+        "document_kind": "any",
+        "backends": ("altium",),
+        "use": ["pcb_focus_board", "app_find_menu_command", "app_run_menu",
+                "app_list_open_dialogs", "app_ui", "app_press_dialog_button",
+                "proj_get_differences"],
+        "avoid": [("proj_sync_pcb", "runs an ECO; use Component Links to edit "
+                                   "the associations between existing parts")],
+        "note": ("Focus the intended PCB. Run Project|Component Links, then "
+                 "inspect the awaiting_dialog with app_list_open_dialogs. "
+                 "Verify the pairs before Perform Update. After applying, "
+                 "check the component mappings with proj_get_differences."),
+    },
+    {
         "task": "Delete primitives inside a footprint",
         "keywords": ("delete", "primitive", "footprint", "silkscreen",
                      "track", "clear", "library"),
@@ -87,6 +111,19 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "primitives from a board you never named. Pads are "
             "excluded unless include_pads is set, since removing one "
             "changes the pinout rather than the drawing."),
+    },
+    {
+        "task": "Prepare an assembler CPL with rotation and centroid corrections",
+        "keywords": ("cpl", "centroid", "rotation", "assembler", "eurocircuits"),
+        "when": (("cpl",), ("assembler", "rotation"), ("eurocircuits",)),
+        "document_kind": "project",
+        "backends": ("altium",),
+        "use": ["proj_prepare_assembly_cpl"],
+        "avoid": [],
+        "note": (
+            "Use the native Altium placement CSV with the reviewed profile for "
+            "that assembler. Check the draft in its viewer. Keep the physical "
+            "placement unchanged when adjusting a model's zero angle."),
     },
     {
         "task": "Set mechanical layer names and kinds on a BOARD",
@@ -225,13 +262,17 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "custom pads go with drawing_numbers, every number printed on the "
             "land drawing as read, and drawing_dims placing each one (copied, "
             "never worked out): pitches, gaps, spans, a land's length and width, "
-            "an edge to a centre line; pads that disagree are refused. Work out "
+            "an edge to a centre line, the body (BODY), an edge of a land's "
+            "outline ({pad, edge}), a drill ({pad, hole: true}); pads that "
+            "disagree are refused. Work out "
             "what each number spans from its extension lines: a drawing can "
             "print a different land length per side. A pin "
             "with several lands (a FET's drain bars, a microphone's ring) "
             "repeats its number in custom_pads, so the silkscreen and "
             "courtyard clear every land; lands added afterwards do not; in "
             "drawing_dims D#1, D#2 name the first and second land numbered D. "
+            "One land that serves two pins (a DFN's centre ground land) is "
+            "two lands that meet along an edge, one per number. "
             "A land that is not a rectangle (a stepped corner land, a cut "
             "corner) keeps its real shape: overlapping rectangles of one "
             "number, or the pad plus outline [[x, y], ...]. READ DRAWINGS "
@@ -470,7 +511,7 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "reads each back, with dry_run to preview. It changes the link "
             "only; app_update_from_libraries then brings the drawn symbol "
             "and parameters in line. proj_replace_component swaps the "
-            "symbol itself."),
+            "symbol itself, all_parts for every part of a device."),
     },
     {
         "task": "Mirror or flip a placed schematic component",
@@ -1384,6 +1425,59 @@ _RECIPES: tuple[dict[str, Any], ...] = (
                  "whole design."),
     },
     {
+        "task": "Check how the boards of a multi-board design connect (power, ground, shorts, unmated connectors)",
+        "keywords": ("multi-board", "multiboard", "mbsdoc", "prjmbd", "system",
+                     "boards", "connector", "mating", "interconnect", "harness"),
+        "when": (("multi", "board"), ("multiboard",), ("prjmbd",), ("mbsdoc",),
+                 ("board", "connector", "mating"), ("system", "connectors")),
+        "document_kind": "project",
+        "backends": ("altium",),
+        "use": ["proj_multiboard_audit", "proj_multiboard_connections",
+                "proj_export_multiboard_step"],
+        "avoid": [("proj_get_nets", "reads a multi-board schematic's pins with no net; "
+                                    "the connections and each board's own nets are in "
+                                    "proj_multiboard_connections")],
+        "note": ("Open the .PrjMbd with proj_open. The audit sets each board's own "
+                 "nets against the mating. The 3D assembly (.MbaDoc) can be exported "
+                 "to STEP but not read or moved: Altium does not give scripts its "
+                 "parts or mates."),
+    },
+    {
+        "task": "Pair existing schematic parts with their PCB footprints by unique id",
+        "keywords": ("relink", "unique", "uid", "uniqueid"),
+        "when": (("component", "links"), ("link", "uid"), ("link", "unique"),
+                 ("relink", "pcb"), ("re-link", "pcb"), ("match", "unique", "id")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["app_run_menu", "app_list_open_dialogs", "app_set_dialog_control",
+                "app_press_dialog_button"],
+        "avoid": [("proj_sync_pcb", "an ECO places and deletes parts; Component Links "
+                                    "only links parts already on both sides")],
+        "note": ("With the board in front, app_run_menu(\"Project|Component Links\", "
+                 "expect_dialog=\"Component Links\") opens Altium's Edit Component Links "
+                 "and answers awaiting_dialog. Read it with app_list_open_dialogs, match "
+                 "the parts there and apply, or cancel it. "
+                 "sch_set_component_unique_id sets one part's unique id when it is "
+                 "known."),
+    },
+    {
+        "task": "Annotate a project by your own rules (a range per sheet, locks by pattern, sub-parts packed, was-is, undo)",
+        "keywords": ("annotate", "annotation", "renumber", "designators", "range",
+                     "sheet", "lock", "was-is", "matrix"),
+        "when": (("range", "sheet"), ("annotate", "range"), ("renumber", "sheet"),
+                 ("was", "is"), ("lock", "designators"), ("annotation", "matrix")),
+        "document_kind": "project",
+        "backends": ("altium",),
+        "use": ["proj_annotation_matrix_get_state", "proj_annotation_matrix_set_state",
+                "proj_annotation_matrix_get_settings"],
+        "avoid": [("proj_annotate", "its own numbering, one order for the whole "
+                                    "design; no range per sheet, no pattern locks")],
+        "note": ("get_state reads every placed part (closed sheets too) as one table "
+                 "keyed by sheet + place; apply the rules to the table; set_state "
+                 "writes the changed rows in one call and returns each row's values "
+                 "before (send them back to undo). No Altium annotation process runs."),
+    },
+    {
         "task": "Place many database library (DbLib) parts at once",
         "keywords": ("dblib", "database"),
         "when": (("dblib", "parts"), ("database", "library", "parts"),
@@ -1420,6 +1514,25 @@ _RECIPES: tuple[dict[str, Any], ...] = (
                 "pcb_copy_component_placement"],
         "avoid": [],
         "note": "With a designator it lists the parts sharing that part's package.",
+    },
+    {
+        "task": "Move many designators or comments to given positions",
+        "keywords": ("designator", "designators", "comment", "text", "move",
+                     "place", "positions", "position", "coordinates", "many",
+                     "bulk", "silkscreen", "rotation", "different", "each"),
+        "when": (("move", "designators"), ("place", "designators"),
+                 ("designators", "positions"), ("designators", "coordinates"),
+                 ("designators", "bulk"), ("many", "designators"),
+                 ("move", "comments")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["rows_read", "rows_write"],
+        "avoid": [],
+        "note": (
+            "rows_read with doc \"pcb\" and kind \"text\" gives each text's id, "
+            "x, y and rotation (its role says designator or comment); "
+            "rows_write sets x, y and rotation for all of them in one call. "
+            "obj_modify searches the board again for every item."),
     },
     {
         "task": "Reset designator and comment positions on placed parts",
@@ -1505,6 +1618,28 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "note": "obj_modify on ePadObject: JumperID (0 none), SwapID_Pad, SwapID_Part.",
     },
     {
+        "task": "Place custom relief spokes on a pad or via, aimed where they should go",
+        "keywords": ("spoke", "spokes", "custom", "relief", "thermal", "pad", "via",
+                     "corner", "angle", "concave", "vertex"),
+        "when": (("spoke",), ("spokes",), ("custom", "relief"), ("relief", "corner")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_pad_relief_spokes", "pcb_pad_relief", "pcb_repour_polygons"],
+        "avoid": [],
+        "note": (
+            "A custom spoke is only a point on the pad's relief outline; Altium "
+            "runs it straight out of the outline there: square to a straight "
+            "side, along the bisector of a convex corner, along the radius of "
+            "an arc (any angle of a rounded corner's quarter turn). There is "
+            "no angle to set: to aim a spoke, pick the outline point that "
+            "faces that way. On a concave corner it is not poured as asked, "
+            "so the tool refuses it. Name points by side, corner, angle from "
+            "the pad centre, or segment:fraction from pcb_pad_relief's "
+            "outline (exact vertices of a custom pad). The pour shows them "
+            "only where the polygon connect rule lets the pad decide."
+        ),
+    },
+    {
         "task": "Reorder a project's documents or add library search paths",
         "keywords": ("order", "reorder", "document", "sheet", "search",
                      "path", "port", "entry", "names", "identifier",
@@ -1542,6 +1677,60 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "avoid": [("pcb_set_layer_visibility", "shows or hides layers, not "
                    "these drawing preferences")],
         "note": "Altium's own preferences, for every board; a board must be open.",
+    },
+    {
+        "task": "Hide one kind of object (tracks, vias, pads, text) or draw it in draft on boards",
+        "keywords": ("hide", "hidden", "draft", "outline", "draw", "mode",
+                     "kind", "object", "objects", "tracks", "vias", "pads",
+                     "visibility", "screenshot"),
+        "when": (("draw", "mode"), ("draft", "tracks"), ("hide", "tracks"),
+                 ("hide", "vias"), ("hide", "pads"), ("object", "visibility")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_view_options"],
+        "avoid": [("pcb_set_layer_visibility", "hides whole layers, not one "
+                   "kind of object on every layer")],
+        "note": ("pcb_view_options draw_modes {kind: full, draft or hidden}, kinds "
+                 "arc, fill, pad, polygon, dimension, text, track, via, "
+                 "coordinate, region, body: the View Configuration object "
+                 "visibility. One setting for the whole editor: every open "
+                 "board and library changes and nothing is saved in the "
+                 "document. Read draw_modes first and set it back when done "
+                 "(after a screenshot or a render). A .PcbLib in front works "
+                 "too."),
+    },
+    {
+        "task": "Read or set the board's origin (Edit > Origin > Set)",
+        "keywords": ("origin", "datum", "zero", "relative", "absolute", "corner",
+                     "reference", "coordinates"),
+        "when": (("board", "origin"), ("set", "origin"), ("origin", "corner"),
+                 ("relative", "origin"), ("origin", "point")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_board_options"],
+        "avoid": [],
+        "note": ("pcb_board_options reads origin_x, origin_y (absolute) and "
+                 "sets them when both are given. No object moves. Altium "
+                 "shows coordinates from the origin; most tools here take "
+                 "and return absolute positions and do not follow it, so a "
+                 "position given from a board corner still has the origin "
+                 "added by the caller."),
+    },
+    {
+        "task": "Switch the board's display unit between mil and mm",
+        "keywords": ("display", "unit", "units", "mil", "mils", "mm", "metric",
+                     "imperial", "toggle", "status", "bar"),
+        "when": (("display", "unit"), ("toggle", "units"), ("metric", "imperial"),
+                 ("status", "bar", "unit")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_board_options"],
+        "avoid": [("length_units", "sets the unit of this session's tool "
+                   "arguments and replies, not the unit Altium shows")],
+        "note": ("pcb_board_options display_unit mil, mm or toggle (as Ctrl+Q) "
+                 "sets the unit Altium shows in its status bar and dialogs, "
+                 "saved in the board, or in the .PcbLib in front; "
+                 "display_unit_raw is Altium's number for it."),
     },
     {
         "task": "Change the board editor's rotation step or selection behaviour",
@@ -1673,6 +1862,46 @@ _RECIPES: tuple[dict[str, Any], ...] = (
                  "are unavailable on AD21 and earlier."),
     },
     {
+        "task": "Set the solder or paste mask expansion of a fill or region",
+        "keywords": ("fill", "fills", "region", "regions", "mask", "paste",
+                     "solder", "soldermask", "expansion", "opening", "manual",
+                     "free"),
+        "when": (("fill", "mask"), ("region", "mask"), ("fill", "paste"),
+                 ("region", "paste"), ("fill", "expansion"),
+                 ("region", "expansion")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["obj_query", "obj_modify"],
+        "avoid": [],
+        "note": ("On eFillObject and eRegionObject: SolderMaskExpansionMode "
+                 "and PasteMaskExpansionMode (0 no mask, 1 rule, 2 manual), "
+                 "SolderMaskExpansion and PasteMaskExpansion in mils, "
+                 "negative allowed. A value switches its mask to manual; in "
+                 "one set string the modes go in first, and a value beside "
+                 "another mode for its mask is refused. Every write is read "
+                 "back. IsFreePrimitive (read only, any board object) is "
+                 "Altium's own test for an object no part owns. In a PcbLib "
+                 "footprint: lib_set_footprint_mask."),
+    },
+    {
+        "task": "Set the solder or paste mask expansion of a footprint's fills or regions",
+        "keywords": ("fill", "fills", "region", "regions", "mask", "paste",
+                     "solder", "soldermask", "expansion", "opening", "footprint",
+                     "library", "pcblib"),
+        "when": (("footprint", "mask"), ("library", "mask"), ("footprint", "paste"),
+                 ("pcblib", "mask"), ("footprint", "fill"), ("footprint", "region")),
+        "document_kind": "library",
+        "backends": ("altium",),
+        "use": ["lib_set_footprint_mask", "lib_get_footprint_primitives"],
+        "avoid": [("obj_modify", "acts on a board; with a library in front it "
+                                 "reaches another open board or none")],
+        "note": ("lib_set_footprint_mask(kind, layer, selected, solder_mode / "
+                 "paste_mode none, rule or manual, solder_expansion / "
+                 "paste_expansion): modes go in first, a value makes its mask "
+                 "manual, every write is read back. "
+                 "lib_get_footprint_primitives(mask=True) reads them."),
+    },
+    {
         "task": "Set up a rigid-flex board: split it into regions, give each a layer stack, add bend lines",
         "keywords": ("rigid", "flex", "rigid-flex", "region", "regions", "split",
                      "bend", "bending", "stack", "substack", "fold", "planning"),
@@ -1719,6 +1948,24 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "note": ("pcb_physical_stack lists every layer with Z and thickness; "
                  "pcb_set_dielectric sets Dk, Df, thickness and stiffener on a "
                  "dielectric or mask layer; pcb_add_layer takes above / below."),
+    },
+    {
+        "task": "Solve an impedance profile's trace width or pair gap",
+        "keywords": ("impedance", "profile", "solve", "solver", "calculate",
+                     "recalculate", "width", "gap", "ohm", "field"),
+        "when": (("impedance", "solve"), ("impedance", "solver"),
+                 ("impedance", "calculate"), ("impedance", "recalculate"),
+                 ("profile", "width")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_impedance_profile", "pcb_impedance_profile_layer",
+                "pcb_compute_impedance"],
+        "avoid": [("pcb_calc", "a closed-form estimate, not Altium's field solver")],
+        "note": ("Set the profile and enable its layers, then pcb_compute_impedance "
+                 "runs the Layer Stack Manager's solver and writes the widths, gaps "
+                 "and impedances into the board. Each line solves what its mode "
+                 "says (width, gap or impedance); a newly enabled layer solves its "
+                 "width."),
     },
     {
         "task": "The Layer Stack Manager shows old values after a scripted stack change",
@@ -1779,17 +2026,22 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "note": "Altium's own zone (\"3B\") for each object on the active sheet.",
     },
     {
-        "task": "Set the board's snap, track, via or visible grid",
+        "task": "Set the board's snap, track, via or visible grid, or its colours and styles",
         "keywords": ("grid", "snap", "track", "via", "visible", "dot",
-                     "board"),
+                     "board", "colour", "color", "style", "fine", "coarse"),
         "when": (("board", "grid"), ("snap", "grid"), ("track", "grid"),
-                 ("via", "grid")),
+                 ("via", "grid"), ("grid", "colour"), ("grid", "color"),
+                 ("grid", "style")),
         "document_kind": "board",
         "backends": ("altium",),
         "use": ["pcb_set_grids"],
         "avoid": [("obj_set_grid", "sets the schematic's grid, not the board's")],
         "note": ("Mils. Every value is read back; the grid for moving parts "
-                 "follows the snap grid."),
+                 "follows the snap grid. fine_color / coarse_color and "
+                 "fine_style / coarse_style (lines, dots, none) set how the "
+                 "visible grid is drawn; display_unit (mm / mil) is the "
+                 "grid's own unit, which snap_unit does not set; a .PcbLib "
+                 "in front is acted on."),
     },
     {
         "task": "Export one placed part's 3D model to STEP",
@@ -1925,8 +2177,8 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "use": ["obj_query", "pcb_get_component_pads", "obj_count"],
         "avoid": [
             ("pcb_get_vias", "net= still looks at every via on the board"),
-            ("pcb_get_pad_properties", "looks at every pad and stops at 500 "
-                                       "without saying so"),
+            ("pcb_get_pad_properties", "looks at every pad and stops at its "
+                                       "limit (500), with truncated set"),
         ],
         "note": (
             "On a board only an exact Net=, Component=, Layer= or "
@@ -2007,6 +2259,56 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "note": "pcb_place_vias takes the whole list in one call.",
     },
     {
+        "task": "Fan out pads to vias (dog-bones) for planes",
+        "keywords": ("fanout", "dogbone", "escape"),
+        "when": (("fanout",), ("dogbone",), ("fan", "out", "pad")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_fanout_pads", "pcb_run_drc"],
+        "avoid": [("pcb_place_vias", "places vias where you say, with no "
+                                     "track and no clearance check")],
+        "note": ("pcb_fanout_pads picks each via's spot against the board's "
+                 "clearance rules and never puts a via in a pad; dry_run "
+                 "shows the plan first."),
+    },
+    {
+        "task": "Move a via or track and keep it connected",
+        "keywords": ("drag", "stretch", "nudge"),
+        "when": (("drag",), ("move", "via", "connected"), ("move", "track", "connected")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_drag_copper"],
+        "avoid": [("obj_modify", "moves the object alone and leaves the "
+                                 "tracks joined to it behind")],
+        "note": ("pcb_drag_copper stretches the tracks that end on the moved "
+                 "copper and refuses a move that would leave copper behind."),
+    },
+    {
+        "task": "Route a net through waypoints with a clearance check",
+        "keywords": ("waypoint", "waypoints"),
+        "when": (("waypoint",), ("route", "through", "points")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_route_path"],
+        "avoid": [("pcb_place_tracks", "writes the tracks as given, with no "
+                                       "clearance check")],
+        "note": ("pcb_route_path makes every leg 0, 45 or 90 degrees, puts a "
+                 "via where a waypoint changes layer, and writes nothing "
+                 "that clashes."),
+    },
+    {
+        "task": "Compare the netlist before and after a schematic edit",
+        "keywords": ("netlist", "snapshot", "regression"),
+        "when": (("netlist", "before"), ("netlist", "after"), ("netlist", "compare")),
+        "document_kind": "project",
+        "backends": ("altium",),
+        "use": ["proj_compare_netlist"],
+        "avoid": [("proj_get_differences", "compares the schematics with the "
+                                           "board, not with an earlier netlist")],
+        "note": ("Call proj_compare_netlist before the edit and again after; "
+                 "it names renamed nets, moved pins and new single-pin nets."),
+    },
+    {
         "task": "Count tracks, vias, pads or any objects without reading them",
         "keywords": ("count", "number", "total", "tally", "quantity", "track",
                      "via", "pad", "layer"),
@@ -2042,7 +2344,8 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "pcb_get_copper(kinds=..., layer=..., selected=...) reads one "
             "layer of one kind in a second or two; every kind of a busy "
             "board takes minutes, and each page walks the board again. "
-            "Lengths are internal units (coord_per_mil in the reply), "
+            "Lengths are internal units (coord_per_mil in the reply, "
+            "coord_per_mm in a mm session), "
             "positions absolute."),
     },
     {
@@ -2060,6 +2363,21 @@ _RECIPES: tuple[dict[str, Any], ...] = (
             "when only the names are wanted. Filters and writers take the "
             "internal name (TopLayer, MidLayer1, Mechanical21) or the "
             "board's own name."),
+    },
+    {
+        "task": "Count the signal layers, or find which layers hold anything",
+        "keywords": ("signal", "electrical", "used", "empty", "count",
+                     "layers"),
+        "when": (("signal", "layers"), ("layer", "used"), ("empty", "layer"),
+                 ("electrical", "layers")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_layer_info"],
+        "avoid": [],
+        "note": ("pcb_layer_info gives signal_layer_count, the electrical "
+                 "layers in stack order with used for each, and with "
+                 "used_layers=True every layer anything sits on, Mechanical17 "
+                 "and up included; it also reads a PcbLib in front."),
     },
     {
         "task": "Change many pads of a footprint at once",
@@ -2147,6 +2465,23 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "use": ["pcb_view", "obj_zoom"],
         "avoid": [],
         "note": "pcb_view action get, then set with what it gave.",
+    },
+    {
+        "task": "Let the user pick a point or an object with a click",
+        "keywords": ("pick", "click", "cursor", "clicked"),
+        "when": (("user", "click"), ("user", "pick"), ("pick", "object"),
+                 ("pick", "point"), ("pick", "location")),
+        "document_kind": "board",
+        "backends": ("altium",),
+        "use": ["pcb_pick"],
+        "avoid": [("app_ui", "clicks the interface itself; pcb_pick waits "
+                             "for the person's own click and says what it "
+                             "hit")],
+        "note": ("pcb_pick location / object wait for the click in Altium "
+                 "(Esc cancels) and hold the bridge meanwhile: say what to "
+                 "click first. object_at reads the object at a point. Its "
+                 "filter and object_type reach the object again with "
+                 "obj_query."),
     },
     {
         "task": "Measure the distance between two board objects",
@@ -2338,6 +2673,8 @@ _GENERIC = frozenset((
 #: misses, those questions moved into the tuned set and a NEW held-out
 #: set was written first, and scored, before the change.
 _SYNONYMS: dict[str, tuple[str, ...]] = {
+    "componentlinks": ("componentlinking",),
+    "sourceuniqueid": ("componentlinking",),
     "put": ("place",),
     "reflect": ("mirror",),
     "duplicate": ("copy",),
@@ -2386,6 +2723,10 @@ def _tokens(text: str) -> set[str]:
 def _query_tokens(task: str) -> set[str]:
     """The caller's words, plus the words the tools use for the same thing."""
     words = _tokens(task)
+    if any(phrase in (task or "") for phrase in (
+        "器件链接", "元件链接", "器件配对", "元件配对", "元器件关联",
+    )):
+        words.add("componentlinking")
     # "many" is a stopword, so "place many tracks" would read as "place a
     # track" and miss the bulk route. As a quantity it
     # asks for the batch tools, the way "bulk" does.
@@ -2428,7 +2769,8 @@ def _score(recipe: dict, task: str, document_kind: str) -> int:
     this module exists to prevent. The subject words have to outweigh
     the verb, so a keyword hit counts for more than a tool-name hit.
     """
-    if document_kind and recipe["document_kind"] not in (document_kind, "any"):
+    if document_kind and recipe["document_kind"] not in (
+            *_RECIPE_KINDS.get(document_kind, (document_kind,)), "any"):
         return 0
     if not task:
         return 1
@@ -2525,7 +2867,7 @@ def derived_recipes(task: str, docs: dict[str, str],
                     limit: int = 6) -> list[dict[str, Any]]:
     """Recipes read off the tool docstrings, for what the table misses.
 
-    THE HAND-WRITTEN TABLE IS TEN ENTRIES AGAINST SEVEN HUNDRED TOOLS,
+    The hand-written table is ten entries against seven hundred tools,
     and an empty answer from it reads as "no such capability" however
     carefully the note says otherwise. That reading has been made and
     reported more than once.
@@ -2591,8 +2933,13 @@ def derived_recipes(task: str, docs: dict[str, str],
 
 def guidance_for(task: str = "", document_kind: str = "",
                  backend: str = "",
-                 docs: Optional[dict[str, str]] = None) -> dict[str, Any]:
-    """The recipes and dead ends matching one question. Pure, testable."""
+                 docs: Optional[dict[str, str]] = None,
+                 server_backend: str = "altium", brief: bool = True) -> dict[str, Any]:
+    """The recipes and dead ends matching one question. Pure, testable.
+
+    A document_kind with no task is a request for what to know about that
+    kind: the reply is its ``briefing`` (briefings.py, for ``backend`` or
+    else ``server_backend``) and the titles of its recipes."""
     task = (task or "").strip()
     document_kind = (document_kind or "").strip().lower()
     backend = (backend or "").strip().lower()
@@ -2600,6 +2947,15 @@ def guidance_for(task: str = "", document_kind: str = "",
     if document_kind and document_kind not in DOCUMENT_KINDS:
         return {"ok": False, "reason": (
             f"document_kind must be one of {', '.join(DOCUMENT_KINDS)}")}
+    if brief and document_kind and document_kind != "any" and not task:
+        from ..briefings import briefing
+        result = guidance_for("", document_kind, backend, None, server_backend, brief=False)
+        result.pop("note", None)
+        return {"ok": True, "document_kind": document_kind,
+                "briefing": briefing(document_kind, backend or server_backend),
+                "recipe_titles": [r["task"] for r in result["recipes"]],
+                "not_possible": [d["capability"] for d in result["not_possible"]],
+                "note": "Give a task for a recipe in full."}
 
     def on_backend(entry) -> bool:
         return not backend or backend in entry["backends"]
@@ -2681,6 +3037,12 @@ def with_reach(result: dict[str, Any], reach_of) -> dict[str, Any]:
                     named.add(item.get("tool", "") if isinstance(item, dict)
                               else str(item))
     for dead in result.get("not_possible") or []:
+        # A briefing (document_kind with no task) lists dead ends by
+        # TITLE, as plain strings; a task answer lists them as dicts.
+        # Reading every entry as a dict failed every briefing with
+        # "'str' object has no attribute 'get'".
+        if not isinstance(dead, dict):
+            continue
         for item in dead.get("do_instead") or []:
             named.add(str(item))
     reach = {n: reach_of(n) for n in sorted(named) if n and reach_of(n)}
@@ -2697,7 +3059,7 @@ def register_guidance_tools(mcp):
                          backend: str = "") -> dict[str, Any]:
         """How to do something correctly, and what is genuinely impossible.
 
-        USE THIS BEFORE CONCLUDING A CAPABILITY IS MISSING. The costly
+        Use this before concluding a capability is missing. The costly
         mistakes are aiming a board tool at a library and reporting a
         capability absent when it exists; both give a confident wrong
         answer, not an error.
@@ -2716,8 +3078,11 @@ def register_guidance_tools(mcp):
             task: What you are trying to do, in your own words, e.g.
                 "delete silkscreen from a footprint". Matched on
                 keywords, so a rough phrase is fine.
-            document_kind: Narrow to one of library, board, schematic,
-                project, any. Optional.
+            document_kind: Narrow to one of board, schematic, pcblib,
+                schlib, library (both libraries), project, outjob, any.
+                Given with no task, the reply is what to know before
+                working on that kind (``briefing``) and the titles of its
+                recipes.
             backend: altium, kicad or easyeda. Optional; omit to see
                 every backend's answer.
 
@@ -2738,5 +3103,8 @@ def register_guidance_tools(mcp):
                 docs[spec.name] = getattr(spec, "description", "") or ""
         except Exception:            # noqa: BLE001
             docs = {}
-        result = guidance_for(task, document_kind, backend, docs)
+        # The server is named for its backend (eda-agent-altium), and a
+        # briefing is the server's own unless another backend is asked.
+        own = str(getattr(mcp, "name", "") or "").rsplit("-", 1)[-1] or "altium"
+        result = guidance_for(task, document_kind, backend, docs, server_backend=own)
         return with_reach(result, reach_of)

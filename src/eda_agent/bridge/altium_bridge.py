@@ -59,7 +59,7 @@ from .recovery import (
     CORRUPT_RESPONSE,
 )
 
-from ..safety import refuse_command
+from ..safety import refuse_command, refuse_in_viewer
 
 logger = logging.getLogger("eda_agent.bridge")
 
@@ -245,6 +245,27 @@ def _trace_log(workspace_dir: Path, msg: str) -> None:
         pass
 
 
+REPLY_DIR_ENV = "EDA_AGENT_REPLY_DIR"
+
+
+def _capture_reply(command: str, params: dict, reply: Any) -> None:
+    """With EDA_AGENT_REPLY_DIR naming a folder, write each bridge reply there
+    whole, with its command and parameters, one JSON file per call.
+    activity.log keeps only the first 200 characters of a reply. Off by
+    default; never raises."""
+    folder = os.environ.get(REPLY_DIR_ENV, "").strip()
+    if not folder:
+        return
+    try:
+        path = Path(folder)
+        path.mkdir(parents=True, exist_ok=True)
+        name = f"{time.time():.3f}_{re.sub(r'[^A-Za-z0-9_.-]', '_', command)}.json"
+        body = {"command": command, "params": params, "reply": reply}
+        (path / name).write_text(json.dumps(body, default=str), encoding="utf-8")
+    except (OSError, TypeError, ValueError):  # a debug copy never fails the call
+        pass
+
+
 # ---------------------------------------------------------------------------
 # Event-driven response pickup (Windows).
 #
@@ -332,6 +353,135 @@ def _close_dir_watcher(handle) -> None:
         pass
 
 
+# ---------------------------------------------------------------------------
+# Event-driven wake for the Altium Pascal side (Windows)
+#
+# Altium's DelphiScript engine leaks ~2 KB of script-symbol heap memory on
+# every TTimer event re-entry (measured at 5.2 GB over a 20-hour session on
+# AD 26.1.1.7 at 30 ms idle polling). StatusForm.dfm now hosts an off-screen
+# TButton (Caption='eda_wake') and writes ``wake.ready`` into its workspace
+# on StartMCPPump. After publishing a request file, Python posts WM_COMMAND
+# (BN_CLICKED = 0) to StatusForm for that button handle, waking the Pascal
+# dispatcher in <1 ms without stealing focus and letting tmr_Poll drop to
+# the 2 s watchdog cadence.
+#
+# Degrades gracefully: when user32 is unavailable (WSL/non-Windows) or
+# ``wake.ready`` is absent (older script or isolated test workspace),
+# _wake_altium is a no-op and tmr_Poll picks up the request as before.
+# ---------------------------------------------------------------------------
+
+_WAKE_READY_FILE = "wake.ready"
+_WAKE_BUTTON_CAPTION = "eda_wake"
+_WM_COMMAND = 0x0111
+
+_user32 = None
+_ENUM_WINDOWS_PROC = None
+if sys.platform == "win32":
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        _user32 = ctypes.WinDLL("user32", use_last_error=True)
+        _ENUM_WINDOWS_PROC = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        _user32.EnumWindows.restype = wintypes.BOOL
+        _user32.EnumWindows.argtypes = [_ENUM_WINDOWS_PROC, wintypes.LPARAM]
+        _user32.FindWindowExW.restype = wintypes.HWND
+        _user32.FindWindowExW.argtypes = [
+            wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        _user32.PostMessageW.restype = wintypes.BOOL
+        _user32.PostMessageW.argtypes = [
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        _user32.IsWindow.restype = wintypes.BOOL
+        _user32.IsWindow.argtypes = [wintypes.HWND]
+        _user32.GetParent.restype = wintypes.HWND
+        _user32.GetParent.argtypes = [wintypes.HWND]
+        _user32.GetWindowTextW.restype = ctypes.c_int
+        _user32.GetWindowTextW.argtypes = [
+            wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        _user32.GetWindowThreadProcessId.argtypes = [
+            wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    except Exception as _e:  # pragma: no cover - platform dependent
+        _user32 = None
+        _ENUM_WINDOWS_PROC = None
+        logger.debug("win32 wake unavailable, falling back to timer poll: %s", _e)
+
+
+def _win32_window_text(hwnd: int) -> str:
+    if _user32 is None or not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        n = _user32.GetWindowTextW(hwnd, buf, 256)
+        return buf.value[:n] if n > 0 else ""
+    except (OSError, ctypes.ArgumentError):
+        return ""
+
+
+def _is_valid_wake_target(form_hwnd: int, wake_hwnd: int,
+                          title_prefix: str) -> bool:
+    """Confirm cached handles still refer to StatusForm and its wake button.
+
+    Guards against recycled HWNDs after a crash or RecreateWnd (e.g. toggling
+    Always-on-top on StatusForm) so WM_COMMAND can never reach another window.
+    """
+    if _user32 is None or not form_hwnd or not wake_hwnd:
+        return False
+    try:
+        if not (_user32.IsWindow(form_hwnd) and _user32.IsWindow(wake_hwnd)):
+            return False
+        if int(_user32.GetParent(wake_hwnd)) != int(form_hwnd):
+            return False
+        if not _win32_window_text(form_hwnd).startswith(title_prefix):
+            return False
+        return _win32_window_text(wake_hwnd) == _WAKE_BUTTON_CAPTION
+    except (OSError, ctypes.ArgumentError):
+        return False
+
+
+def _find_wake_target(title_prefix: str,
+                      pid: Optional[int] = None) -> Optional[tuple[int, int]]:
+    """Locate ``(form_hwnd, wake_hwnd)`` for Altium's MCP status window."""
+    if _user32 is None or _ENUM_WINDOWS_PROC is None:
+        return None
+    found: list[tuple[int, int]] = []
+
+    def _on_window(hwnd, _lparam):
+        try:
+            if pid is not None:
+                win_pid = wintypes.DWORD(0)
+                _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                if int(win_pid.value) != int(pid):
+                    return True
+            if not _win32_window_text(hwnd).startswith(title_prefix):
+                return True
+            btn = _user32.FindWindowExW(hwnd, 0, None, _WAKE_BUTTON_CAPTION)
+            if btn:
+                found.append((int(hwnd), int(btn)))
+                return False
+        except (OSError, ctypes.ArgumentError):
+            pass
+        return True
+
+    try:
+        cb = _ENUM_WINDOWS_PROC(_on_window)
+        _user32.EnumWindows(cb, 0)
+    except (OSError, ctypes.ArgumentError):
+        return None
+    return found[0] if found else None
+
+
+def _post_wake(form_hwnd: int, wake_hwnd: int) -> bool:
+    """Post WM_COMMAND (BN_CLICKED) for ``wake_hwnd`` to ``form_hwnd``."""
+    if _user32 is None or not form_hwnd or not wake_hwnd:
+        return False
+    try:
+        return bool(_user32.PostMessageW(form_hwnd, _WM_COMMAND, 0, wake_hwnd))
+    except (OSError, ctypes.ArgumentError):
+        return False
+
+
 #: Set by Claude Code in every process it starts; one per Claude process.
 CLAUDE_SOCKET_ENV = "CLAUDE_CODE_MESSAGING_SOCKET"
 
@@ -414,7 +564,7 @@ os.environ[SESSION_ENV] = _SESSION_TAG
 _SEQUENCE = itertools.count(1)
 
 
-def dialog_owner(workspace_dir: Path) -> Optional[dict[str, Any]]:
+def dialog_owner(workspace_dir: Path, *, include_request_id: bool = False) -> Optional[dict[str, Any]]:
     """Whose call raised the dialog Altium is showing, from what is on disk.
 
     The handler that raised a modal is still running, so its progress
@@ -444,7 +594,10 @@ def dialog_owner(workspace_dir: Path) -> Optional[dict[str, Any]]:
                 break
     except OSError:
         pass
-    return {"session": tag, "yours": tag == _SESSION_TAG.lower(), "command": command}
+    owner = {"session": tag, "yours": tag == _SESSION_TAG.lower(), "command": command}
+    if include_request_id:
+        owner["request_id"] = request_id
+    return owner
 
 
 def _queue_is_alive(workspace_dir: Path) -> bool:
@@ -456,15 +609,22 @@ def _queue_is_alive(workspace_dir: Path) -> bool:
     Only ANOTHER session's marker counts: this session has one call in
     flight at a time, so a marker of its own is a leftover, and treating
     it as a queue would hide a dead loop from a session working alone.
+    A marker older than the longest call is a halted handler's leftover
+    too: nothing removes it while the loop is dead, and counting it kept
+    every ping waiting, ``relaunch``'s check for a live bridge included.
     """
+    from .script_crash import CALL_CEILING_S
+
+    now = time.time()
     try:
-        if time.time() - (workspace_dir / "queue.json").stat().st_mtime < _QUEUE_FRESH_S:
+        if now - (workspace_dir / "queue.json").stat().st_mtime < _QUEUE_FRESH_S:
             return True
     except OSError:
         pass
     own = f"progress_{_SESSION_TAG}-"
     try:
         return any(not p.name.lower().startswith(own)
+                   and now - p.stat().st_mtime < CALL_CEILING_S
                    for p in Path(workspace_dir).glob("progress_*.json"))
     except OSError:
         return False
@@ -928,7 +1088,16 @@ class AltiumBridge:
         # The script version Altium last reported (every ping carries it),
         # and when a reply last said this server is out of date.
         self._loop_script_version = ""
+        # Cached Win32 (form_hwnd, wake_hwnd) for StatusForm's off-screen
+        # btn_Wake control; re-validated before every PostMessageW.
+        self._wake_target: Optional[tuple[int, int]] = None
         self._outdated_noted_at = 0.0
+
+    @property
+    def session_document(self) -> str:
+        """The document this session's commands are run on, '' when none."""
+        self._load_session_doc()
+        return self._session_doc
 
     def _load_session_doc(self) -> None:
         """Take the session's document from its file when the file has
@@ -1081,17 +1250,33 @@ class AltiumBridge:
         if not self.is_altium_running():
             raise AltiumNotRunningError()
         self.ensure_workspace()
+        self._start_configured_bridge()
         self._attached = True
         self._attach_time = time.monotonic()
         self._start_keepalive()
         logger.info("Attached to Altium Designer (file-based IPC, protocol v%d)", PROTOCOL_VERSION)
         return True
 
+    def _start_configured_bridge(self) -> None:
+        """Start a configured polling loop before publishing a design command."""
+        project_file = os.environ.get("EDA_AGENT_ALTIUM_SCRIPT_PROJECT")
+        if not project_file or sys.platform != "win32":
+            return
+        target = self._wake_target
+        title = self.process_manager.STATUS_FORM_TITLE
+        if target and _is_valid_wake_target(target[0], target[1], title):
+            return
+        if maintenance_in_progress(self.config.workspace_dir):
+            return
+        from .altium_startup import ensure_started
+        ensure_started(self, Path(project_file).expanduser())
+
     def detach(self) -> None:
         self._stop_keepalive()
         self._attached = False
         self._attach_time = None
         self._detach_hint_shown = False
+        self._wake_target = None
 
     def _ensure_keepalive(self) -> None:
         if self._attached and self._keepalive_thread and self._keepalive_thread.is_alive():
@@ -1242,6 +1427,40 @@ class AltiumBridge:
     def _progress_path(self, request_id: str) -> Path:
         return self.config.workspace_dir / f"progress_{request_id}.json"
 
+    def _wake_altium(self) -> bool:
+        """Notify Altium's StatusForm that a request file is ready.
+
+        Only runs when ``wake.ready`` exists inside THIS bridge's workspace,
+        so isolated test workspaces and older Pascal scripts never enumerate
+        or signal windows. Returns True if WM_COMMAND was posted.
+        """
+        if _user32 is None:
+            return False
+        wake_marker = self.config.workspace_dir / _WAKE_READY_FILE
+        if not wake_marker.exists():
+            self._wake_target = None
+            return False
+        title_prefix = getattr(
+            self.process_manager, "STATUS_FORM_TITLE", "EDA Agent MCP")
+        target = self._wake_target
+        if target is not None and _is_valid_wake_target(
+                target[0], target[1], title_prefix):
+            if _post_wake(target[0], target[1]):
+                return True
+        self._wake_target = None
+        pid: Optional[int] = None
+        try:
+            info = self.process_manager.get_altium_info()
+            if info is not None and info.pid:
+                pid = int(info.pid)
+        except Exception:                        # noqa: BLE001
+            pid = None
+        target = _find_wake_target(title_prefix, pid=pid)
+        if target is None:
+            return False
+        self._wake_target = target
+        return _post_wake(target[0], target[1])
+
     def _publish_request(self, request: CommandRequest) -> None:
         """Publish a request to its own per-request file.
 
@@ -1278,6 +1497,7 @@ class AltiumBridge:
         except PermissionError:
             discard(tmp_path)
             raise
+        self._wake_altium()
         logger.debug("Published request %s: %s", request.id, request.command)
 
     def _poll_response(self, request_id: str, timeout: float) -> CommandResponse:
@@ -1366,13 +1586,14 @@ class AltiumBridge:
             if first_appearance is None and now >= next_dialog_probe:
                 next_dialog_probe = now + _DIALOG_PROBE_EVERY
                 early = self._dialog_probe()
-                if early and early.get("blocked") and self._recover_script_crash(
+                startup_probe = getattr(_CALL, "startup_probe", False)
+                if not startup_probe and early and early.get("blocked") and self._recover_script_crash(
                         request_id, response_path, early) == "continue":
                     continue
                 # A box the crashed call is no longer there to answer: this
                 # call answers it rather than failing on it (see
                 # _clear_orphan_crash).
-                if early and early.get("blocked") and self._clear_orphan_crash(
+                if not startup_probe and early and early.get("blocked") and self._clear_orphan_crash(
                         request_id, early) == "continue":
                     continue
                 # Another session is clearing a crash or restarting the
@@ -1392,13 +1613,16 @@ class AltiumBridge:
                         f"after={waited:.1f}s "
                         f"summary={early.get('summary', '')[:120]}",
                     )
-                    owner = dialog_owner(workspace_dir)
+                    owner = dialog_owner(workspace_dir, include_request_id=True)
+                    owner_id = owner.pop("request_id", None) if owner else None
                     raise AltiumTimeoutError(
                         f"Altium is showing a modal dialog {waited:.0f}s into "
                         f"this call, so the handler cannot run and waiting for "
                         f"the timeout would tell you nothing more."
                         + self._dialog_suffix(early, owner),
                         details={"dialogs": early, "raised_by": owner,
+                                 "dialog_for_request": (
+                                     owner_id == request_id and progress_path.exists()),
                                  "blocked_after_seconds": round(waited, 1)},
                     )
             # DO NOT OPEN AN EMPTY RESPONSE. SaveToFile creates the file
@@ -1483,6 +1707,10 @@ class AltiumBridge:
                     return CommandResponse.from_dict(data)
 
             if time.monotonic() >= deadline:
+                # A failed cold launch may have opened the script compiler.
+                # Return its state without triggering the ordinary restart.
+                if getattr(_CALL, "startup_probe", False):
+                    break
                 # A handler can halt with no box on screen, the box answered
                 # already: its progress file stays, so without this the
                 # wait below ran out every extension first.
@@ -1852,10 +2080,13 @@ class AltiumBridge:
         workspace_dir = self.config.workspace_dir
         request_path = self._request_path(request.id)
         withdrawn = False
+        from .script_crash import left_undeleted
         try:
             if request_path.exists():
+                # Asked first: the loop drops the id once the file is gone.
+                taken = left_undeleted(workspace_dir, request.id)
                 request_path.unlink()
-                withdrawn = True
+                withdrawn = not taken
         except OSError:
             withdrawn = False
         details = exc.details if isinstance(exc.details, dict) else {}
@@ -1928,6 +2159,8 @@ class AltiumBridge:
 
     def _execute_command(self, command: str, params: dict[str, Any], timeout: float) -> Any:
         """Execute a command synchronously (blocking)."""
+        if command not in ("application.ping", "application.stop_server"):
+            self._start_configured_bridge()
         if not _unpinned(command, params):
             self._load_session_doc()
         request = CommandRequest(
@@ -1982,6 +2215,9 @@ class AltiumBridge:
             data = _with_envelope_notes(response.data, response)
             if command == "application.ping" and isinstance(data, dict):
                 self._loop_script_version = str(data.get("script_version") or "")
+                from . import script_crash
+
+                script_crash.note_script_projects(data.get("script_projects"))
             data = self._with_outdated_note(command, data)
             if shown and isinstance(data, dict):
                 data = dict(data)
@@ -2014,22 +2250,50 @@ class AltiumBridge:
         logger.warning("Command %s failed: %s - %s", command, code, message)
         raise_for_code(code, message, details)
 
+    def in_viewer_mode(self) -> bool:
+        """Whether Altium runs as a viewer. An answer is kept for a
+        second: the items of a bulk call each ask."""
+        at, answer = getattr(self, "_viewer_seen", (None, False))
+        now = time.monotonic()
+        if at is not None and now - at < 1.0:
+            return answer
+        try:
+            from ..ui import windows
+            answer = windows.in_viewer_mode(self.process_manager.STATUS_FORM_TITLE)
+        except Exception:                                # noqa: BLE001
+            answer = False
+        self._viewer_seen = (now, answer)
+        return answer
+
+    def _refusal(self, command: str, params: Optional[dict]) -> Optional[dict]:
+        """The error of a command that must not run, or None if it may."""
+        message = refuse_command(command, params)
+        if message is not None:
+            return {"code": "REFUSED_BY_POLICY", "message": message}
+        # The windows are only looked at for a command it would matter to.
+        message = refuse_in_viewer(command, params)
+        if message is not None and self.in_viewer_mode():
+            return {"code": "ALTIUM_VIEWER_MODE", "message": message}
+        return None
+
     def send_command(
         self,
         command: str,
         params: Optional[dict[str, Any]] = None,
         timeout: Optional[float] = None,
     ) -> Any:
-        refusal = refuse_command(command, params)
+        refusal = self._refusal(command, params)
         if refusal is not None:
-            return {"success": False, "error": {
-                "code": "REFUSED_BY_POLICY", "message": refusal}}
+            return {"success": False, "error": refusal}
         if not self.is_altium_running():
             raise AltiumNotRunningError()
         if timeout is None:
             timeout = self.config.poll_timeout
         self._ensure_keepalive()
-        return self._execute_command(command, one_spelling(params or {}), timeout)
+        params = one_spelling(params or {})
+        result = self._execute_command(command, params, timeout)
+        _capture_reply(command, params, result)
+        return result
 
     @contextlib.contextmanager
     def expecting(self, title: str):
@@ -2052,7 +2316,7 @@ class AltiumBridge:
         # goes to Altium in one bulk request. See bridge/bulk.py.
         from . import bulk
         collector = bulk.current()
-        if collector is not None and refuse_command(command, params) is None:
+        if collector is not None and self._refusal(command, params) is None:
             return await collector.submit(command, params or {}, timeout)
         try:
             return await self.send_command_direct(command, params, timeout)
@@ -2067,6 +2331,35 @@ class AltiumBridge:
         await self.send_command_direct(
             "application.set_active_document", {"file_path": path})
         return await self.send_command_direct(command, params, timeout)
+
+    async def ensure_target_async(self, target_document: str = "",
+                                  target_project: str = "",
+                                  timeout: Optional[float] = None) -> dict:
+        """Put the document a tool call names in front before the tool runs (#491).
+
+        Altium's Ensure (EnsureTarget in StatusForm.pas, #428) opens the
+        project, opens the document inside it and brings it to the front,
+        or refuses with nothing run; it raises the refusal here. The
+        document in front then becomes the session's, so every command of
+        the call, and of later calls until the session moves on, is run on
+        it (SessionFocus). A project alone makes the project focused, and
+        its document in front the session's.
+        """
+        params: dict[str, Any] = {}
+        if target_document:
+            params["target_document"] = target_document
+        if target_project:
+            params["target_project"] = target_project
+        if not params:
+            return {}
+        data = await self.send_command_direct(
+            "application.get_active_document", params, timeout)
+        front = str((data or {}).get("file_path") or "") if isinstance(data, dict) else ""
+        doc = front or target_document
+        if doc and "://" not in doc:
+            self._session_doc = doc
+            self._session_doc_at = keep_session_doc(self.config.workspace_dir, doc)
+        return data if isinstance(data, dict) else {}
 
     async def _library_to_focus(self, command: str, exc: Exception) -> str:
         """The only open library of the kind a refused ``library.*``
@@ -2099,6 +2392,11 @@ class AltiumBridge:
         the exception its own call would have raised. Items after a failed
         one are not run unless ``keep_going``.
         """
+        refusal = next((r for r in (self._refusal(command, item) for item in items)
+                        if r is not None), None)
+        if refusal is not None:
+            return [(False, AltiumCommandError(refusal["message"], code=refusal["code"]))
+                    for _ in items]
         params: dict[str, Any] = {"bulk_count": len(items),
                                   "bulk_continue": bool(keep_going)}
         for index, item in enumerate(items):
@@ -2147,10 +2445,9 @@ class AltiumBridge:
         timeout: Optional[float] = None,
     ) -> Any:
         """Send one request now, collector or not."""
-        refusal = refuse_command(command, params)
+        refusal = self._refusal(command, params)
         if refusal is not None:
-            return {"success": False, "error": {
-                "code": "REFUSED_BY_POLICY", "message": refusal}}
+            return {"success": False, "error": refusal}
         if not self.is_altium_running():
             raise AltiumNotRunningError()
         if timeout is None:
@@ -2166,14 +2463,16 @@ class AltiumBridge:
                    f"CALL cmd={command} tag={_SESSION_TAG}")
         loop = asyncio.get_running_loop()
         # The caller's context, so the request carries its turn mark.
+        sent = one_spelling(params or {})
         result = await loop.run_in_executor(
             _executor,
             contextvars.copy_context().run,
             self._execute_command,
             command,
-            one_spelling(params or {}),
+            sent,
             timeout,
         )
+        _capture_reply(command, sent, result)
         if _wants_board_in_view(command):
             try:
                 await loop.run_in_executor(

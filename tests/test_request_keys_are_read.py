@@ -61,10 +61,20 @@ PY_DIR = REPO / "src" / "eda_agent"
 #: Keys the handler deliberately does not read, with the reason. An
 #: entry here is a decision, not an exemption to be added casually.
 INTENTIONALLY_UNREAD: dict[tuple[str, str], str] = {
+    ("generic.run_process", "target_document"):
+        "StatusForm.EnsureTarget verifies and focuses the PCB before executing the menu process",
     # Read before the handler, by the document-ownership check in
     # StatusForm.ProcessSingleRequest (OwnTarget), not by App_RunProcess.
     ("application.run_process", "file_path"):
         "names the document an open acts on, for the ownership check",
+    # Read by PadArg(Src, IsOp, 'paste_top_enabled') in Lib_SetPadProperties,
+    # a helper whose key is an argument the scan cannot follow.
+    ("library.set_pad_properties", "paste_top_enabled"):
+        "read through PadArg, which takes the key as an argument",
+    # Read before the handler, by CommandLeavesDocuments in StatusForm.pas:
+    # a grid read says so, and the bridge does not record the board edited.
+    ("pcb.set_grids", "action"):
+        "marks a call with nothing to set as a read, for the edited record",
 }
 
 _CASE_FN = re.compile(r"'([a-z_0-9]+)'\s*:\s*Result\s*:=\s*(\w+)\(")

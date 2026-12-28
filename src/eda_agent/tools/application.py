@@ -2,6 +2,7 @@
 # Copyright (c) 2026 George Saliba <george.saliba@salitronic.com>
 """Application-level tools for Altium Designer MCP Server."""
 
+import asyncio
 import functools
 import os
 import re
@@ -10,7 +11,7 @@ import unicodedata
 from typing import Any, Optional
 from .. import __version__ as _mcp_server_version
 from ..bridge import get_bridge, AltiumNotRunningError
-from ..bridge.exceptions import AltiumCommandError
+from ..bridge.exceptions import AltiumCommandError, AltiumTimeoutError
 from ..cli import get_bundled_scripts_path
 from .datasheet_hints import DATASHEET_RULES
 from ..atomicfile import replace_with_retry
@@ -21,19 +22,18 @@ _VERSION_RE = re.compile(r"SCRIPT_VERSION\s*=\s*'([^']+)'")
 
 _SESSION_REMINDER = {
     "__DATASHEET_FIRST__": (
-        "MANDATORY for this whole session: every device-related "
-        "claim (pin function, pin number, rating, package, "
-        "polarity, register, timing, threshold, behaviour, "
-        "footprint pad map) requires the manufacturer datasheet, "
-        "fetched and cited, BEFORE the answer. No exceptions. No "
-        "'I'll assume'. No leaning on Comment / Description / "
-        "Value, distributor copy, or prior-turn memory. WebSearch "
-        "+ WebFetch the manufacturer PDF first, then answer with "
-        "a section/page citation."
+        "For this session: a device-related claim (pin function, "
+        "pin number, rating, package, polarity, register, timing, "
+        "threshold, behaviour, footprint pad map) rests on the "
+        "manufacturer datasheet, fetched and cited before the "
+        "answer, rather than on Comment / Description / Value, "
+        "distributor copy or earlier-turn memory. WebSearch and "
+        "WebFetch the manufacturer PDF, then answer with a "
+        "section or page citation."
     ),
-    "title": "Datasheet discipline, mandatory before every device-related claim",
+    "title": "Datasheet discipline before device-related claims",
     "rule": (
-        "For ANY question that touches a real device (IC, sensor, "
+        "For a question that touches a real device (IC, sensor, "
         "regulator, MOSFET, connector, passive, anything), the "
         "manufacturer datasheet is the only authoritative source. "
         "Symbol metadata can be wrong, distributor pages can be "
@@ -179,6 +179,26 @@ def _script_location(loaded: Any) -> tuple[Optional[bool], list[str]]:
 RELOAD_STEP = ("close the script project in Altium's Projects panel (right-click Altium_API.PrjScr, Close Project), reopen it and run StartMCPServer")
 
 
+#: What helps when the script Altium runs is the newer side: this server was
+#: started from an older install than the scripts Altium has open.
+SERVER_STEP = ("Start this server from the install those scripts came from, "
+               "or update this one, then restart the MCP client (in an "
+               "editor: reload the window)")
+
+
+def _newer(running: str, bundled: str) -> bool:
+    """Whether the running SCRIPT_VERSION is later than the bundled one.
+
+    Versions are dotted numbers (2026.11.26.1). One that is not reads as
+    not newer, and the caller keeps the stale-cache message.
+    """
+    try:
+        return ([int(x) for x in running.split(".")]
+                > [int(x) for x in bundled.split(".")])
+    except ValueError:
+        return False
+
+
 def _unit_stamp_check(bridge: Any, loaded: Any) -> tuple[dict, list[str]]:
     """Compare each unit's running stamp with the files Altium loaded.
 
@@ -244,6 +264,19 @@ def register_meta_tools(mcp):
     which also made the minimal toolset impossible there.
     """
 
+    # FastMCP.list_tools builds a protocol object for every schema. Search
+    # the live registrations directly instead. Minimal mode uses ToolRegistry.
+    manager = getattr(mcp, "_tool_manager", None)
+
+    async def known_tool(name: str) -> bool:
+        if name in (getattr(mcp, "hidden", None) or {}):
+            return True
+        if manager is not None:
+            return manager.get_tool(name) is not None
+        if hasattr(mcp, "get"):
+            return mcp.get(name) is not None
+        return any(t.name == name for t in await mcp.list_tools())
+
     @mcp.tool()
     async def tool_catalog(
         category: str = "",
@@ -252,29 +285,22 @@ def register_meta_tools(mcp):
         query: str = "",
         with_description: bool = False,
         with_schema: bool = False,
+        limit: Optional[int] = None,
+        offset: int = 0,
     ) -> dict[str, Any]:
-        """Find tools by category, maturity, interaction or text, without
-        loading every schema.
+        """Find tools. Start with limit=0 for category counts only.
 
-        Filters (all optional, AND-combined):
-            category: core, application, project, library, generic,
-                schematic, pcb, audit, design, simulation, routing, meta,
-                parts, altium365 (and kicad on the KiCad backend). "core" is the
-                EDA-agnostic main flow and the usual start. No filter
-                returns the live ``categories`` map.
-            maturity: ``offline`` (no Altium), ``simulator`` or
-                ``live_only``.
-            interaction: readonly | silent | modal | partial. ``modal``
-                pops a blocking dialog; ``partial`` leaves the job
-                incomplete.
-            query: case-insensitive substring of the name or description.
-            with_description: include the one-line summary per tool.
-            with_schema: include parameters and required list; needed
-                before tool_invoke under the minimal toolset. Capped, so
-                filter first.
+        All filters combine. query matches part of a name or description,
+        ignoring case. Categories include core (cross-editor tools),
+        application, project, library, generic, schematic, pcb, audit, design,
+        simulation, routing, meta, parts, altium365 and kicad.
+        maturity is offline, simulator or live_only. interaction is readonly,
+        silent, modal (blocking dialog) or partial (job left incomplete).
 
-        Returns ``{count, tools:[{name, category, maturity, interaction
-        [, description][, parameters, required]}], categories:{cat: n}}``.
+        count and categories cover all matches. tools lists up to limit
+        matches (default all) by category then name. Pass next_offset as
+        offset to continue. with_description adds summaries. with_schema
+        adds parameters and required names for pages of at most 40 tools.
         """
         from .metadata import tool_metadata
 
@@ -282,84 +308,76 @@ def register_meta_tools(mcp):
 
         from .folds import reach_of
 
-        tools = list(await mcp.list_tools())
+        if offset < 0 or (limit is not None and limit < 0):
+            return {"error": "limit and offset must be non-negative"}
+        tools = list(manager.list_tools() if manager is not None else await mcp.list_tools())
         # Members of a family tool and single-item tools are not
         # advertised; they are listed with how to reach them.
         tools += list((getattr(mcp, "hidden", {}) or {}).values())
         q = query.lower().strip()
-        out = []
+        matches = []
         cat_counts: dict[str, int] = {}
         for t in tools:
+            if q and q not in t.name.lower() and q not in (t.description or "").lower():
+                continue
             md = tool_metadata(t.name)
-            reach = reach_of(t.name)
-            if reach:
-                md = dict(md, reach=reach)
             if category and md["category"] != category:
                 continue
             if maturity and md["maturity"] != maturity:
                 continue
             if interaction and md["interaction"] != interaction:
                 continue
-            desc = (t.description or "").strip()
-            if q and q not in t.name.lower() and q not in desc.lower():
-                continue
             cat_counts[md["category"]] = cat_counts.get(md["category"], 0) + 1
-            rec = dict(md)
+            if limit != 0:
+                matches.append((md, t))
+
+        count = sum(cat_counts.values())
+        matches.sort(key=lambda pair: (pair[0]["category"], pair[0]["name"]))
+        page = matches[offset:None if limit is None else offset + limit]
+        out = []
+        for rec, t in page:
+            reach = reach_of(t.name)
+            if reach:
+                rec["reach"] = reach
             if with_description:
+                desc = (t.description or "").strip()
                 rec["description"] = desc.split("\n", 1)[0][:200]
-            if with_schema:
-                # A FastMCP tool and a captured ToolSpec both expose
-                # inputSchema, so this reads the same in either toolset.
-                schema = getattr(t, "inputSchema", None) or {}
+            if with_schema and len(page) <= _SCHEMA_CAP:
+                # ToolSpec computes inputSchema on access. Only build
+                # schemas the caller will actually receive.
+                schema = getattr(t, "parameters", None)
+                if schema is None:
+                    schema = getattr(t, "inputSchema", None) or {}
                 rec["parameters"] = schema.get("properties", {})
                 rec["required"] = schema.get("required", [])
             out.append(rec)
-        out.sort(key=lambda r: (r["category"], r["name"]))
         result: dict[str, Any] = {
-            "count": len(out),
+            "count": count,
             "categories": dict(sorted(cat_counts.items())),
             "tools": out,
         }
+        if out and offset + len(out) < count:
+            result["next_offset"] = offset + len(out)
         if with_schema and len(out) > _SCHEMA_CAP:
-            # Returning hundreds of schemas would defeat the purpose of
-            # the minimal toolset, so drop them and say so rather than
-            # truncate silently.
-            for entry in out:
-                entry.pop("parameters", None)
-                entry.pop("required", None)
             result["schema_omitted"] = (
-                f"{len(out)} tools matched, over the {_SCHEMA_CAP} cap; "
-                f"narrow with category/query to get parameters")
+                f"{len(out)} tools on this page, over the {_SCHEMA_CAP} cap; "
+                f"narrow with category/query or use limit={_SCHEMA_CAP}")
         return result
 
     @mcp.tool()
     async def tool_invoke(name: str, arguments: Optional[dict] = None) -> dict[str, Any]:
-        """Invoke any registered tool by name: the companion to
-        `tool_catalog`.
+        """Run a registered tool by name, including hidden tools.
 
-        A client with a limited context can expose only the core tools plus
-        this pair: discover a tool with `tool_catalog`, then run it here by
-        name without ever loading its schema. ``arguments`` is the tool's
-        keyword-argument dict.
+        First call tool_catalog(query="<name>", with_schema=True). Use its
+        parameters and required names to build the arguments dict. Names
+        can differ between backends.
 
-        GET THE ARGUMENT NAMES FIRST. Under the minimal toolset no schema
-        is loaded up front, so call
-        ``tool_catalog(query="<name>", with_schema=True)`` and use the
-        ``parameters``/``required`` it returns. Guessing is a real failure
-        mode: several tools take names that look obvious but are not
-        (``current_amps``, not ``current_a``), and the same tool can differ
-        between backends.
-
-        Returns the tool's own result (JSON-decoded), or ``{"error": ...}``
-        for an unknown/disallowed name. Note: bypassing the schema means
-        argument mistakes surface as the target tool's own error, not a
-        pre-validation message.
+        Returns tool and result, or error for an unknown name or failed
+        call. A tool can also report errors inside result.
         """
         import json as _json
 
-        tools = await mcp.list_tools()
-        known = {t.name for t in tools} | set(getattr(mcp, "hidden", {}) or {})
-        if name not in known:
+        if not await known_tool(name):
             return {"error": f"unknown tool: {name}"}
         # Prevent self-recursion; tool_catalog is fine to invoke.
         if name == "tool_invoke":
@@ -386,7 +404,7 @@ def register_meta_tools(mcp):
         return out
 
 
-async def _run_declared_menu(bridge, menu_path: str) -> dict:
+async def _run_declared_menu(bridge, menu_path: str, expect_dialog: str = "") -> dict:
     """Run a menu path through the command Altium's menu files give it.
 
     The focused document picks the menu bar, because "Tools|Teardrops"
@@ -413,7 +431,13 @@ async def _run_declared_menu(bridge, menu_path: str) -> dict:
                 "reason": (f"{menu_path!r} is not in the "
                            f"{editor or 'focused'} editor's menus as Altium "
                            f"declares them"),
-                "nearest": near}
+                "nearest": near,
+                "next_step": ("an item Altium builds while it runs, such as one "
+                              "that names the open project (Validate PCB Project "
+                              "<name>), is in no menu file: app_menu with "
+                              "how=\"click\" (app_click_menu) clicks the real "
+                              "menu, and with list_only it lists what the menu "
+                              "holds now")}
     refusal = refuse_process(item.command)
     if refusal is not None:
         return {"success": False, "dispatched": False,
@@ -422,15 +446,43 @@ async def _run_declared_menu(bridge, menu_path: str) -> dict:
     params = "|".join(p.strip() for p in item.params.split("|") if p.strip())
     params = "|".join("=".join(s.strip() for s in p.split("=", 1))
                       for p in params.split("|") if p)
-    result = await bridge.send_command_async(
-        "generic.run_process", {"process": item.command, "params": params})
+    component_links = (
+        item.command.casefold() == "workspacemanager:documentoptions"
+        and "action=componentlinking" in params.casefold().split("|")
+    )
+    if component_links and editor != "PCB":
+        return {"success": False, "dispatched": False, "error": "FOCUS_PCB_REQUIRED",
+                "menu_path": menu_path, "next_tool": "pcb_focus_board"}
     out = {"success": True, "dispatched": True, "outcome_verified": False,
            "menu_path": "|".join(item.path), "editor": editor,
            "command": item.command, "params": params,
-           "shortcut": item.shortcut or None,
-           "note": ("run through the command behind the menu item, with no "
-                    "menu walk; Altium does not report whether a process "
-                    "did anything, so read the result back")}
+           "shortcut": item.shortcut or None}
+    arguments = {"process": item.command, "params": params}
+    if component_links and active.get("file_path"):
+        arguments["target_document"] = active["file_path"]
+    try:
+        result = await bridge.send_command_async("generic.run_process", arguments)
+    except AltiumTimeoutError as exc:
+        # An explicit title takes precedence over automatic recognition.
+        # The caller checks it for both built-in and installed menu paths.
+        if expect_dialog:
+            raise
+        details = exc.details or {}
+        report = details.get("dialogs") or {}
+        dialogs = report.get("dialogs") or []
+        if not (component_links and details.get("dialog_for_request")
+                and report.get("blocked") and len(dialogs) == 1):
+            raise
+        title = dialogs[0].get("title") or ""
+        if not title.casefold().startswith("edit component links"):
+            raise
+        return {**out, "status": "awaiting_dialog", "dialog_title": title,
+                "awaiting_dialog": True, "dialog": title,
+                "next_tool": "app_list_open_dialogs"}
+    if isinstance(result, dict) and result.get("success") is False:
+        return result
+    out["note"] = ("Altium does not report whether a dispatched process "
+                   "took effect. Read the result back.")
     if isinstance(result, dict):
         out["bridge"] = result
     return out
@@ -545,14 +597,14 @@ def register_application_tools(mcp):
         - Executable path
         - Whether the MCP bridge is attached
 
-        MORE THAN ONE ALTIUM. ``candidate_count`` and ``candidate_pids``
+        More than one Altium. ``candidate_count`` and ``candidate_pids``
         list every instance, and ``selected_by`` says how ``pid`` was
         chosen: the instance owning the bridge's status window, or the
         only one with a visible window. When neither decides it, ``pid``
         is None, ``ambiguous`` is True and ``reason`` explains, and every
         UI tool refuses rather than read the wrong process's dialogs.
 
-        MORE THAN ONE eda-agent SERVER. ``other_servers`` lists the other
+        More than one eda-agent server. ``other_servers`` lists the other
         servers recorded on this workspace (pid and start time), and
         ``warnings`` says so when there are any. A warning only: several
         sessions at once are allowed, and nothing is stopped.
@@ -584,11 +636,17 @@ def register_application_tools(mcp):
         call lands somewhere unexpected, set it with
         ``lib_set_current_component``.
 
+        ``active_document`` is the document really in front, read without
+        moving the focus; ``session_document`` is the one this session's
+        commands run on (Altium puts it back in front before each), '' when
+        the session has none yet.
+
         Returns:
             ``{"backend", "bridge_answering", "script_version_match",
             "running_script_version", "deployed_script_version",
-            "altium_version", "active_document", "open_document_count",
-            "unsaved": [paths], "warnings", "next_step"}``.
+            "altium_version", "active_document", "session_document",
+            "open_document_count", "unsaved": [paths], "warnings",
+            "next_step"}``.
 
             ``warnings`` is empty when nothing needs attention.
             ``next_step`` is the single thing worth doing first, or empty.
@@ -624,10 +682,14 @@ def register_application_tools(mcp):
         active: dict[str, Any] = {}
         open_count = 0
         unsaved: list[str] = []
+        session_doc = ""
         if answering:
+            # What is in front now, as the person sees it: asked without
+            # this session's document, so the call does not bring that
+            # document back over the one someone is working in.
             try:
                 active = await bridge.send_command_async(
-                    "application.get_active_document") or {}
+                    "application.get_active_document", {"front": "true"}) or {}
             except Exception as exc:            # noqa: BLE001
                 warnings.append(f"could not read the active document: {exc}")
             try:
@@ -645,6 +707,14 @@ def register_application_tools(mcp):
                 warnings.append(
                     "no document is focused, so any tool that acts on the "
                     "focused document has nothing to act on")
+            session_doc = str(getattr(bridge, "session_document", "") or "")
+            front = str(active.get("file_path") or "")
+            if session_doc and front and session_doc.lower() != front.lower():
+                warnings.append(
+                    f"this session's commands run on {session_doc}, which Altium "
+                    f"puts back in front first; {front} is in front now. "
+                    "app_set_active_document makes the one in front this "
+                    "session's.")
             if unsaved and not next_step:
                 next_step = (
                     f"{len(unsaved)} document(s) have unsaved changes. "
@@ -658,6 +728,7 @@ def register_application_tools(mcp):
             "deployed_script_version": ping.get("bundled_script_version"),
             "altium_version": ping.get("altium_version") or "",
             "active_document": active,
+            "session_document": session_doc,
             "open_document_count": open_count,
             "unsaved": unsaved,
             "warnings": warnings,
@@ -666,30 +737,40 @@ def register_application_tools(mcp):
 
     @mcp.tool()
     async def app_attach() -> dict[str, Any]:
-        """Connect to a running Altium Designer instance.
+        """Connect to a running Altium Designer instance and verify the bridge.
 
-        This verifies Altium is running and the polling script is responding.
-        The Altium_API.PrjScr script must be running (StartMCPServer) in Altium.
+        When EDA_AGENT_ALTIUM_SCRIPT_PROJECT is configured, starts that
+        polling script on demand. Open Altium before calling this tool.
 
         Returns:
             Dictionary with attachment status
         """
         bridge = get_bridge()
         try:
-            bridge.attach()
-            script_loaded = bridge.ping()
+            await asyncio.to_thread(bridge.attach)
+            script_loaded = await asyncio.to_thread(bridge.ping)
             return _with_session_reminder({
-                "attached": True,
+                "attached": script_loaded,
                 "script_loaded": script_loaded,
                 "message": "Connected to Altium Designer, script is responding"
                 if script_loaded
-                else "Altium is running but script is not responding. Run StartMCPServer in Altium_API.PrjScr.",
+                else ("The Altium bridge is not responding. Set "
+                      "EDA_AGENT_ALTIUM_SCRIPT_PROJECT for on-demand startup "
+                      "or run StartMCPServer in Altium."),
             })
         except AltiumNotRunningError as e:
             return _with_session_reminder({
                 "attached": False,
                 "script_loaded": False,
                 "message": str(e),
+            })
+        except AltiumCommandError as e:
+            return _with_session_reminder({
+                "attached": False,
+                "script_loaded": False,
+                "error": e.code,
+                "message": str(e),
+                "details": e.details,
             })
 
     @mcp.tool()
@@ -705,6 +786,10 @@ def register_application_tools(mcp):
         CHECK ``still_dirty``: Altium declines to save, silently, while a
         command is active in the editor, and ``saved`` is false then. Run
         ``app_exit_active_command`` and retry.
+
+        A file marked read-only on disk is not written: it is listed in
+        ``read_only_not_saved``, and ``saved`` is false when any of them
+        holds edits (``read_only_unsaved``).
 
         Returns:
             Dict with ``saved``, ``still_dirty``, ``libraries_left_unedited``,
@@ -751,7 +836,7 @@ def register_application_tools(mcp):
     async def app_exit_active_command() -> dict[str, Any]:
         """Close a transaction a crashed handler left open in Altium.
 
-        THE TOOL FOR "A command is currently active and save cannot be
+        The tool for "A command is currently active and save cannot be
         completed at this time", when every save is refused. The state
         lives in Altium, so it survives restarting the polling loop and
         Escape does not clear it; it is left by a handler that died
@@ -1045,13 +1130,15 @@ def register_application_tools(mcp):
 
     @mcp.tool()
     async def app_detach() -> dict[str, Any]:
-        """Stop the Altium MCP polling loop. CALL THIS WHEN YOU'RE FINISHED.
+        """Stop the Altium MCP polling loop. Call this when you're finished.
 
         While the loop runs it holds Altium's scripting engine, so some of
         Altium's own script-backed commands may not respond. This saves
         edited and modified documents, leaves clean ones alone, and stops
-        the loop. Afterwards the user must run StartMCPServer again (File
-        > Run Script) before any more tools work, so detach only when done.
+        the loop, so detach only when done. With
+        EDA_AGENT_ALTIUM_SCRIPT_PROJECT set, the next command starts it
+        again. Without it the user must run StartMCPServer (File > Run
+        Script) before any more tools work.
 
         Returns:
             attached False always; stopped True only when Altium answered
@@ -1093,7 +1180,8 @@ def register_application_tools(mcp):
         """Check that Altium and its bridge script answer, and that the
         running script is the version on disk. A mismatch or a non-empty
         ``stale_units`` means Altium runs an old compile: close and reopen
-        the script project to recompile.
+        the script project to recompile. Altium NEWER than the bundle is
+        this server being the old side; ``message`` says which.
 
         Returns:
             ``success``, ``mcp_server_version``, ``altium_script_version``,
@@ -1158,6 +1246,14 @@ def register_application_tools(mcp):
         elif altium_ver == bundled:
             match = True
             msg = f"Altium script is responding (version {altium_ver})."
+        elif _newer(altium_ver, bundled):
+            match = False
+            msg = (
+                f"SERVER OLDER THAN THE SCRIPT: Altium is running version "
+                f"{altium_ver}, and this server's bundle is {bundled} "
+                f"({script_path}). Reopening the script project changes "
+                f"nothing. {SERVER_STEP}."
+            )
         else:
             match = False
             msg = (
@@ -1173,6 +1269,12 @@ def register_application_tools(mcp):
             msg = f"{msg} {location_warnings[0]}"
         stamp_fields, stamp_warnings = _unit_stamp_check(bridge, loaded)
         warnings = stamp_warnings + warnings
+        if getattr(bridge, "in_viewer_mode", bool)():
+            viewer = ("Altium is in Viewer mode, usually because its licence "
+                      "seat is in use elsewhere: designs can be read but not "
+                      "changed or saved.")
+            warnings = [viewer] + warnings
+            msg = f"{msg} {viewer}"
         if stamp_warnings:
             match = False
             msg = f"{msg} {stamp_warnings[0]}"
@@ -1385,6 +1487,46 @@ def register_application_tools(mcp):
             "application.release_document", params)
 
     @mcp.tool()
+    async def app_edited_documents(project_path: str = "", file_path: str = "",
+                                   acknowledge_lost: bool = False) -> dict[str, Any]:
+        """Which open documents hold edits that are not saved to disk.
+
+        The bridge's own record, by full path: every command that edits
+        marks the document it changed, and the entry goes when the file
+        on disk gets newer (any save, Altium's own File > Save included)
+        or the bridge closes it. Altium's ``modified`` flag cannot answer
+        this: it misses edits made through the API, and on a PcbLib it
+        reads false while the editor shows the library edited. The record
+        is journaled in the workspace, so a script restart or a crash
+        keeps it. Edits made by hand in Altium are not in it; app_list_documents
+        gives both (``unsaved``).
+
+        Args:
+            project_path: Only documents of this project (full .PrjPcb
+                path). Two projects may each hold a PCB.PcbDoc: each is
+                its own entry.
+            file_path: Only this document (full path).
+            acknowledge_lost: Clear the ``lost`` list (of file_path, or
+                all of it) instead of reading.
+
+        Returns:
+            ``documents`` (each ``file_path``, ``projects``, ``last_edit``,
+            ``last_command``, ``session``, ``file_age_then`` /
+            ``file_age_now``, ``open``, ``note``), ``lost`` (documents
+            edited and gone unsaved: closed without saving, or not open
+            when the bridge started again), ``journal``. With
+            acknowledge_lost, ``acknowledged``.
+        """
+        params = {k: v for k, v in (("project_path", project_path),
+                                    ("file_path", file_path)) if v}
+        if acknowledge_lost:
+            params.pop("project_path", None)
+            return await get_bridge().send_command_async(
+                "application.acknowledge_lost", params)
+        return await get_bridge().send_command_async(
+            "application.get_edited_documents", params)
+
+    @mcp.tool()
     async def app_list_documents() -> list[dict[str, Any]]:
         """List all documents known to the current Altium workspace.
 
@@ -1403,10 +1545,14 @@ def register_application_tools(mcp):
             - loaded: True if the doc is resident in the editor server.
               False means it's a project member on disk whose editor
               state hasn't been opened yet.
-            - modified: True if the editor holds unsaved edits. A false
-              is a floor rather than a clean bill, since the flag does
-              not always propagate from ProcessControl. app_save_all
-              measures file timestamps instead of trusting it.
+            - modified: Altium's own flag. A false is a floor rather than
+              a clean bill: it misses edits made through the API, and on
+              a PcbLib it reads false while the editor shows it edited.
+            - edited: True if a command edited it and the file on disk
+              has not been saved since (the bridge's own record,
+              app_edited_documents); last_edit and last_command with it.
+            - unsaved: modified or edited. The one to ask before reading
+              a document's file from disk.
         """
         bridge = get_bridge()
         result = await bridge.send_command_async("application.get_open_documents")
@@ -1460,30 +1606,42 @@ def register_application_tools(mcp):
         return result
 
     @mcp.tool()
-    async def app_set_active_document(file_path: str) -> dict[str, Any]:
-        """Set a specific document as the active (focused) document,
-        opening it first when it is a file Altium has not loaded yet (a
-        member of a project just opened, say).
+    async def app_set_active_document(file_path: str,
+                                      project_path: str = "") -> dict[str, Any]:
+        """Bring a document to the front by its full path, and check it is.
+
+        A bare file name is taken when exactly one open document carries
+        it; two open files of that name, or a relative path, are refused
+        (it could name the same-named file of another project). With
+        project_path the project is opened if needed, the document must be
+        one of its documents, and it is opened inside it when not loaded.
+        The front is read back; anything else in front is refused.
 
         Args:
-            file_path: Full path to the document to activate
+            file_path: Absolute path of the document, or its file name
+                when only one open document has it.
+            project_path: Absolute path of its project (.PrjPcb); needed to
+                open a document that is not loaded.
 
         Returns:
-            Dictionary with result of the operation; ``opened`` true when
-            the document had to be opened first.
+            ``file_path``, ``project_path``, ``opened`` (the document was
+            opened first), ``project_opened``.
         """
         from ..bridge.exceptions import AltiumError
 
         bridge = get_bridge()
+        params = {"file_path": file_path}
+        if project_path:
+            params["project_path"] = project_path
         opened = False
         try:
             result = await bridge.send_command_async(
-                "application.set_active_document", {"file_path": file_path}
-            )
+                "application.set_active_document", params)
         except AltiumError as exc:
-            # Measured: a demo run opened its project and then could not
-            # bring the board forward because no editor had loaded it.
-            if "not loaded" not in str(exc).lower() or not os.path.isfile(file_path):
+            # Without a project the bridge opens nothing: a file that is
+            # not loaded is opened here the old way, then fronted.
+            if (project_path or "not loaded" not in str(exc).lower()
+                    or not os.path.isfile(file_path)):
                 raise
             # file_path names the document the open acts on, so ownership
             # judges that one and not whichever document is in front.
@@ -1493,16 +1651,49 @@ def register_application_tools(mcp):
                 "file_path": file_path})
             opened = True
             result = await bridge.send_command_async(
-                "application.set_active_document", {"file_path": file_path}
-            )
+                "application.set_active_document", params)
         if opened:
             result = {"opened": True, **(result if isinstance(result, dict) else {})}
         if isinstance(result, dict):
             return {"success": True, "file_path": file_path, **result}
-        elif result:
-            return {"success": True, "file_path": file_path, "data": result}
-        else:
-            return {"success": True, "file_path": file_path}
+        return {"success": True, "file_path": file_path}
+
+    @mcp.tool()
+    async def app_set_active_project(project_path: str) -> dict[str, Any]:
+        """Open a project by its full path (if needed) and list its documents.
+
+        Open the project before naming any of its documents: a document
+        opened while its project is closed belongs to no project.
+
+        Args:
+            project_path: Absolute path of the .PrjPcb.
+
+        Returns:
+            ``project_path``, ``opened`` (it was not open before), and
+            ``files``: every document with ``file_path``, ``kind``,
+            ``in_project_folder``, ``exists``, ``loaded``, ``front``,
+            ``modified``, ``edited``, ``unsaved``.
+        """
+        bridge = get_bridge()
+        return await bridge.send_command_async(
+            "application.set_active_project", {"project_path": project_path})
+
+    @mcp.tool()
+    async def app_get_project_files(project_path: str) -> dict[str, Any]:
+        """Every document of an open project by full path, and its state.
+
+        Shared files outside the project folder are listed too. Use it to
+        find a document's full path before naming it.
+
+        Args:
+            project_path: Absolute path of an open .PrjPcb.
+
+        Returns:
+            ``project_path`` and ``files`` as app_set_active_project.
+        """
+        bridge = get_bridge()
+        return await bridge.send_command_async(
+            "application.get_project_files", {"project_path": project_path})
 
     @mcp.tool()
     async def app_get_version() -> dict[str, Any]:
@@ -1575,8 +1766,8 @@ def register_application_tools(mcp):
         kind: Optional[str] = None,
         decimal: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Read, write or clean up a component value. HOW IT IS WRITTEN IS
-        THE USER'S CHOICE on the Config tab of the bridge panel in Altium,
+        """Read, write or clean up a component value. How it is written is
+        the user's choice on the Config tab of the bridge panel in Altium,
         read on every call: RKM (IEC 60062, a letter where the decimal
         point would be: 4K7, 0R005, 2u2, 10uF, 3V3), SI (4.7k, 0.005, 2.2u,
         3.3V), SI with the unit (2.2uF, 100nF, 10uH; never on resistors), or
@@ -1670,39 +1861,80 @@ def register_application_tools(mcp):
         reply["value_format"] = style + ("_unit" if style == "si" and unit == "with" else "")
         return reply
 
-    @mcp.tool()
-    async def app_run_menu(menu_path: str) -> dict[str, Any]:
-        """Dispatch a menu command by path. DISPATCH IS NOT EXECUTION:
-        Altium accepts an unknown or unavailable process in silence, so
-        the reply says ``dispatched`` with ``outcome_verified: false``.
-        Use ``app_click_menu`` when the command must actually run; it
-        clicks the real menu and fails on a path that does not exist.
+    def _expected_dialog(exc: Exception, wanted: str) -> str:
+        """The title of the open dialog a timeout names that contains
+        ``wanted``; '' when none does or nothing was wanted."""
+        wanted = (wanted or "").strip().lower()
+        if not wanted:
+            return ""
+        details = getattr(exc, "details", None) or {}
+        if details.get("dialog_for_request") is False:
+            return ""
+        probe = details.get("dialogs") or {}
+        if probe.get("blocked") is False:
+            return ""
+        for d in probe.get("dialogs") or []:
+            title = str((d or {}).get("title") or "")
+            if wanted in title.lower():
+                return title
+        return ""
 
-        Any path in the focused editor's menu bar works, in English or
-        in any language Altium ships: it is looked up in Altium's own
-        menu definitions (``app_find_menu_command`` searches them) and
-        the command behind it is run, with no menu walk and no focus
-        taken. The reply names the ``command`` and ``params`` used. A
-        path the install does not declare is refused with
-        UNMAPPED_MENU_PATH and the nearest matches.
+    @mcp.tool()
+    async def app_run_menu(menu_path: str, expect_dialog: str = "") -> dict[str, Any]:
+        """Dispatch a menu command by path using the focused editor.
+
+        Dispatch is not execution: Altium accepts an unknown or
+        unavailable process in silence, so the reply says ``dispatched``
+        with ``outcome_verified: false``. Use app_click_menu when the
+        command must actually run; it clicks the real menu and fails on a
+        path that does not exist.
+
+        Resolves built-in paths and Altium's installed menu definitions,
+        including translated captions. Use app_find_menu_command to search.
+        UNMAPPED_MENU_PATH includes nearby matches. Use app_click_menu for
+        a custom menu path visible in Altium.
+
+        For Project|Component Links, focus the intended PCB first. Its
+        Edit Component Links dialog is recognized automatically. Supply
+        ``expect_dialog`` to match a specific title for any menu command.
+        A match verifies only that the requested dialog opened. Inspect
+        it with ``app_list_open_dialogs`` before applying an update.
 
         Args:
             menu_path: Menu path using pipe separators (e.g., "File|Save All")
+            expect_dialog: Part of the title of the dialog the command
+                opens.
 
         Returns:
-            Dictionary with dispatched, outcome_verified (always false),
-            menu_path, and the process used. A reply the bridge could not
-            parse is reported as a failure, not smoothed into a success.
+            Dictionary with dispatched, outcome_verified, menu_path, and
+            the process used. Verify the effect before repeating a command.
         """
         bridge = get_bridge()
+        expect_dialog = (expect_dialog or "").strip()
         try:
-            result = await bridge.send_command_async(
-                "application.execute_menu", {"menu_path": menu_path}
-            )
-        except AltiumCommandError as exc:
-            if getattr(exc, "code", "") != "UNMAPPED_MENU_PATH":
+            try:
+                result = await bridge.send_command_async(
+                    "application.execute_menu",
+                    {"menu_path": menu_path, "unmapped_ok": True}
+                )
+            except AltiumCommandError as exc:
+                if getattr(exc, "code", "") != "UNMAPPED_MENU_PATH":
+                    raise
+                result = {"mapped": False}
+            if isinstance(result, dict) and result.get("mapped") is False:
+                return await _run_declared_menu(bridge, menu_path, expect_dialog)
+        except AltiumTimeoutError as exc:
+            opened = _expected_dialog(exc, expect_dialog)
+            if not opened:
                 raise
-            return await _run_declared_menu(bridge, menu_path)
+            return {"success": True, "dispatched": True, "menu_path": menu_path,
+                    "awaiting_dialog": True, "dialog": opened,
+                    "status": "awaiting_dialog", "dialog_title": opened,
+                    "next_tool": "app_list_open_dialogs",
+                    "outcome_verified": True,
+                    "next_step": ("the dialog is open and holds Altium: read it with "
+                                  "app_list_open_dialogs, then set and press what "
+                                  "the task needs")}
         # Report what the handler said, and nothing it did not say. The
         # previous ``{"success": True, **result}`` did preserve an
         # explicit ``success: false`` (the spread wins), but it INVENTED

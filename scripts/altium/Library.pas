@@ -292,21 +292,36 @@ End;
 { the target (bad path, file missing, doc not loadable), leaving the PREVIOUS   }
 { library current. That one is still a valid eSchLib, so without this check a   }
 { handler reads the WRONG library and labels the answer with the requested      }
-{ path. Compares the full path, falling back to the file name so path-format    }
-{ differences do not cause false negatives.                                     }
+{ path. Compares the full path, slashes either way.                             }
+{                                                                               }
+{ A FILE NAME IS NOT ENOUGH (#436). This used to accept any library whose     }
+{ file name matched, so a library of the same name from another folder (a     }
+{ copy beside the original, another project) passed for the one asked for,   }
+{ and the handler wrote into it. A free library can report only its bare     }
+{ file name, so for that one the library open at WantPath must be this very  }
+{ document.                                                                   }
 Function SchLibIsAtPath(SchLib : ISch_Lib; WantPath : String) : Boolean;
 Var
     Actual : String;
+    AtWant : ISch_Document;
 Begin
     Result := False;
     If (SchLib = Nil) Or (WantPath = '') Then Exit;
     Actual := '';
     Try Actual := SchLib.DocumentName; Except End;
     If Actual = '' Then Exit;
-    If UpperCase(Actual) = UpperCase(WantPath) Then
-        Result := True
-    Else If UpperCase(ExtractFileName(Actual)) = UpperCase(ExtractFileName(WantPath)) Then
+    If UpperCase(CanonicalPathValue('path', Actual))
+        = UpperCase(CanonicalPathValue('path', WantPath)) Then
+    Begin
         Result := True;
+        Exit;
+    End;
+    If LooksAbsolutePath(Actual) Or (Not LooksAbsolutePath(WantPath)) Then Exit;
+    If UpperCase(ExtractFileName(Actual)) <> UpperCase(ExtractFileName(WantPath)) Then Exit;
+    AtWant := Nil;
+    Try AtWant := SchServer.GetSchDocumentByPath(WantPath); Except AtWant := Nil; End;
+    If AtWant = Nil Then Exit;
+    Result := (AtWant = SchLib);
 End;
 
 { Focus a SchLib by path (empty = the focused document) and return it, or Nil  }
@@ -426,8 +441,16 @@ Begin
         ServerDoc := Client.GetDocumentByPath(LibPath);
         If ServerDoc <> Nil Then
         Begin
-            Try ServerDoc.SetModified(True); Except NoteWriteFailed('mark library modified before reload'); End;
-            Try ServerDoc.DoFileSave(''); Except NoteWriteFailed('save library before reload (unsaved edits are lost)'); End;
+            If ReadOnlyHeld(LibPath, ServerDoc.Modified Or DocWasEdited(LibPath)) Then
+            Begin
+                { Edits that cannot be written would be dropped by the reopen. }
+                If ServerDoc.Modified Or DocWasEdited(LibPath) Then Exit;
+            End
+            Else
+            Begin
+                Try ServerDoc.SetModified(True); Except NoteWriteFailed('mark library modified before reload'); End;
+                Try ServerDoc.DoFileSave(''); Except NoteWriteFailed('save library before reload (unsaved edits are lost)'); End;
+            End;
         End;
     Except NoteWriteFailed('save library before reload (unsaved edits are lost)'); End;
 
@@ -505,6 +528,23 @@ Begin
         Result := LastCreatedLibComponent;
 End;
 
+{ LibNameTaken - True when a symbol other than Mine holds Name, case ignored. }
+{ Altium keeps symbol names apart without regard to case: it takes a second  }
+{ symbol of the same name in silence and renames one to Name_1 on save.      }
+{ Mine is Nil for a symbol still to be made. Addresses are compared because  }
+{ two references to one symbol need not be equal.                            }
+Function LibNameTaken(SchLib : ISch_Lib; Name : String; Mine : ISch_Component) : Boolean;
+Var
+    Holder : ISch_Component;
+Begin
+    Result := False;
+    Holder := FindLibComponentInMemory(SchLib, Name);
+    If Holder = Nil Then Exit;
+    Result := True;
+    If Mine <> Nil Then
+        Result := Holder.I_ObjectAddress <> Mine.I_ObjectAddress;
+End;
+
 { LookupLibComponent - a symbol of the open library by name, from memory.    }
 {                                                                             }
 { Use this everywhere instead of calling GetState_SchComponentByLibRef: the  }
@@ -564,6 +604,15 @@ Begin
     If (SchLib = Nil) Or (SchLib.ObjectId <> eSchLib) Then
     Begin
         Result := BuildErrorResponse(RequestId, 'NO_SCHLIB', 'No schematic library is active');
+        Exit;
+    End;
+
+    If LibNameTaken(SchLib, Name, Nil) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NAME_EXISTS',
+            'A symbol named "' + Name + '" already exists in this library '
+            + '(case is ignored); nothing was created. Pick another name, or '
+            + 'change that one with the lib_ symbol tools.');
         Exit;
     End;
 
@@ -1642,6 +1691,58 @@ Begin
     End;
 End;
 
+{ A round, rectangular or octagonal pad, on every copper layer: TopShape is }
+{ the whole of a simple pad, and the top alone of a stacked one.            }
+{ True when each reads back.                                                }
+Function SetPadPlainShape(Pad : IPCB_Pad; Shape : String) : Boolean;
+Var
+    Wanted : TShape;
+Begin
+    Wanted := eRounded;
+    If Shape = 'rectangular' Then Wanted := eRectangular
+    Else If Shape = 'octagonal' Then Wanted := eOctagonal;
+    Pad.TopShape := Wanted;
+    If Pad.Mode <> ePadMode_Simple Then
+    Begin
+        Pad.MidShape := Wanted;
+        Pad.BotShape := Wanted;
+        Result := (Pad.TopShape = Wanted) And (Pad.MidShape = Wanted)
+            And (Pad.BotShape = Wanted);
+    End
+    Else
+        Result := (Pad.TopShape = Wanted);
+End;
+
+{ The bottom copper alone of a stacked pad. Pct is a roundrect's corner. }
+Function SetPadBottomShape(Pad : IPCB_Pad; Shape : String; Pct : Integer) : Boolean;
+Var
+    Wanted : TShape;
+Begin
+    Wanted := eRounded;
+    If Shape = 'rectangular' Then Wanted := eRectangular
+    Else If Shape = 'octagonal' Then Wanted := eOctagonal
+    Else If Shape = 'roundrect' Then Wanted := eRoundedRectangular;
+    If Shape = 'roundrect' Then
+    Begin
+        Pad.SetState_StackShapeOnLayer(eBottomLayer, Wanted);
+        Pad.SetState_StackCRPctOnLayer(eBottomLayer, Pct);
+    End
+    Else
+        Pad.BotShape := Wanted;
+    Result := (Pad.BotShape = Wanted);
+End;
+
+{ The shape word of one copper shape. }
+Function PadShapeWord(Shape : TShape) : String;
+Begin
+    Result := 'unknown';
+    If Shape = eRounded Then Result := 'round'
+    Else If Shape = eRectangular Then Result := 'rectangular'
+    Else If Shape = eOctagonal Then Result := 'octagonal'
+    Else If Shape = eRoundedRectangular Then Result := 'roundrect'
+    Else If ShapeIsCustom(Shape) Then Result := 'custom';
+End;
+
 { The shape words every pad writer takes: round, rectangular, octagonal
   and roundrect. Case and surrounding spaces are ignored, and the rounded
   rectangle spellings roundrectangle, roundedrect and rounded_rectangular
@@ -1769,8 +1870,7 @@ Begin
           refusing to author land patterns at all. Lib_AddFootprintText had the
           full sequence and was the only authoring call that survived a save. }
         PcbLib.Board.AddPCBObject(Pad);
-        PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-            c_Broadcast, PCBM_BoardRegisteration, Pad.I_ObjectAddress);
+        { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
         PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
             c_Broadcast, PCBM_BoardRegisteration, Pad.I_ObjectAddress);
 
@@ -1801,6 +1901,62 @@ Begin
             + '. Focus the library you named and retry; nothing was changed.';
 End;
 
+{ Why LibPath names no library, or '': neither open in Altium nor on disk.   }
+Function MissingLibraryProblem(LibPath : String) : String;
+Var
+    Open : IServerDocument;
+Begin
+    Result := '';
+    Open := Nil;
+    Try Open := Client.GetDocumentByPath(LibPath); Except Open := Nil; End;
+    If Open <> Nil Then Exit;
+    If FileExists(LibPath) And LooksAbsolutePath(LibPath) Then Exit;
+    Result := 'No library is open at ' + LibPath + ' and there is no such file. '
+        + 'Give library_path in full, folder included.';
+End;
+
+{ True when the current PCB or schematic library is the one at LibPath.      }
+Function LibraryIsCurrent(LibPath : String) : Boolean;
+Var
+    PcbLib : IPCB_Library;
+    SchLib : ISch_Lib;
+Begin
+    Result := False;
+    If LowerCase(ExtractFileExt(LibPath)) = '.pcblib' Then
+    Begin
+        PcbLib := Nil;
+        Try PcbLib := PCBServer.GetCurrentPCBLibrary; Except PcbLib := Nil; End;
+        If PcbLib <> Nil Then Result := (PcbLibPathProblem(PcbLib, LibPath) = '');
+    End
+    Else
+    Begin
+        SchLib := Nil;
+        Try SchLib := SchServer.GetCurrentSchDocument; Except SchLib := Nil; End;
+        If SchLib <> Nil Then Result := SchLibIsAtPath(SchLib, LibPath);
+    End;
+End;
+
+{ Open LibPath, and show its own document when that left another in front.    }
+{ False when it is still not the current library.                            }
+Function BringLibraryForward(LibPath : String) : Boolean;
+Var
+    ServerDoc : IServerDocument;
+Begin
+    Result := LibraryIsCurrent(LibPath);
+    If Result Then Exit;
+    ResetParameters;
+    AddStringParameter('ObjectKind', 'Document');
+    AddStringParameter('FileName', LibPath);
+    RunProcess('WorkspaceManager:OpenObject');
+    Result := LibraryIsCurrent(LibPath);
+    If Result Then Exit;
+    ServerDoc := Nil;
+    Try ServerDoc := Client.GetDocumentByPath(LibPath); Except ServerDoc := Nil; End;
+    If ServerDoc = Nil Then Exit;
+    Try Client.ShowDocument(ServerDoc); Except End;
+    Result := LibraryIsCurrent(LibPath);
+End;
+
 { Modify one via inside a footprint (issue #84). The via is addressed by its }
 { footprint-relative position: none within 1 mil is an error, and so is more }
 { than one. Every field is optional. Writes run in the order the reporter    }
@@ -1820,9 +1976,9 @@ Var
     MaskPrim : IPCB_Primitive;
     LibPath, UnitsStr, TargetProblem, Addr, HoleStr, SizeStr, MidStr, BotStr : String;
     TentTopStr, TentBotStr, MaskStr, MaskBotStr, MaskSepStr, XStr, YStr : String;
-    StackStr, EdgeStr, ManualStr, ModeName, SourceName : String;
+    StackStr, EdgeStr, ManualStr, ModeName, SourceName, StructStr : String;
     MidUnverified : Boolean;
-    CacheState : Integer;
+    CacheState, StructCode : Integer;
     ServerDoc : IServerDocument;
     PcbLib : IPCB_Library;
     Footprint : IPCB_LibComponent;
@@ -1842,7 +1998,7 @@ Begin
             Or (ExtractJsonValue(Params, 'mask_from_hole_edge') <> '') Then
         Begin
             Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
-                'Separate mask expansions and hole-edge masks need Altium Designer 25 or later; nothing was changed');
+                'Separate mask expansions and hole-edge masks need AD25+ or AD21.4.1.30; nothing was changed');
             Exit;
         End;
     LibPath := ExtractJsonValue(Params, 'library_path');
@@ -1883,6 +2039,22 @@ Begin
             'mask_manual=false hands the mask to the design rule, so a mask '
             + 'value with it would be ignored; nothing was changed');
         Exit;
+    End;
+    { The IPC-4761 type: a number 0 .. 12 or a name (Utils.pas            }
+    { ViaStructureCode). -1 = not given.                                   }
+    StructStr := ExtractJsonValue(Params, 'structure_type');
+    StructCode := -1;
+    If StructStr <> '' Then
+    Begin
+        StructCode := ViaStructureCode(StructStr);
+        If StructCode < 0 Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'BAD_PARAM',
+                'structure_type is 0 to 12 or a name: none, type1a, type1b, type2a, '
+                + 'type2b, type3a, type3b, type4a, type4b, type5, type6a, type6b, '
+                + 'type7; nothing was changed');
+            Exit;
+        End;
     End;
     If LibPath <> '' Then
     Begin
@@ -2029,6 +2201,10 @@ Begin
                 If Abs(Found.SizeOnLayer(eBottomLayer) - WantC) > Tol Then Ok := False;
             Except Ok := False; End;
         End;
+        { 3b. The IPC-4761 type (checked 0 .. 12 above), before tenting and
+          the mask, so the ones given in this call are what the via keeps. }
+        If StructCode >= 0 Then
+            If Not ViaStructureSet(Found, StructCode) Then Ok := False;
         { 4. Tenting. MEASURED (AD 26.11): the write is kept only while the
           via's mask expansion is manual. On a rule-driven via it is accepted
           and dropped, linked or unlinked. So a rule-driven mask is switched
@@ -2181,7 +2357,8 @@ Begin
         + ',"mask_from_hole_edge":' + EdgeStr
         + ',"stack_mode":"' + ModeName + '"'
         + ',"mid_unverified":' + BoolToJsonStr(MidUnverified)
-        + ',"mask_made_manual":' + BoolToJsonStr(MadeManual) + '}');
+        + ',"mask_made_manual":' + BoolToJsonStr(MadeManual)
+        + ',' + ViaStructureFields(ViaStructureOf(Found)) + '}');
 End;
 
 { Objects per layer across every footprint of a PcbLib (issue #81). Read     }
@@ -2403,8 +2580,7 @@ Begin
     { Same registration as the pad path: the backing board must see the
       object too, or the save discards it. }
     PcbLib.Board.AddPCBObject(Via);
-    PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-        c_Broadcast, PCBM_BoardRegisteration, Via.I_ObjectAddress);
+    { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
     PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
         c_Broadcast, PCBM_BoardRegisteration, Via.I_ObjectAddress);
     Result := Via;
@@ -2494,8 +2670,9 @@ Begin
 End;
 
 { True when a mask field of the op is not what it may hold: a flag other than }
-{ true / false, an expansion that is not a number. Such an op is refused     }
-{ whole, so no via is left half made.                                        }
+{ true / false, an expansion that is not a number, an IPC-4761 type that is  }
+{ not 0 .. 12 or a type name. Such an op is refused whole, so no via is left }
+{ half made.                                                                 }
 Function ViaMaskOpBad(Op : String) : Boolean;
 Var
     F : String;
@@ -2513,6 +2690,8 @@ Begin
     If (F <> '') And (Not IsFloatStr(F)) Then Result := True;
     F := GetBatchField(Op, 'mask_bottom_expansion');
     If (F <> '') And (Not IsFloatStr(F)) Then Result := True;
+    F := GetBatchField(Op, 'structure_type');
+    If (F <> '') And (ViaStructureCode(F) < 0) Then Result := True;
 End;
 
 { Writes the mask fields of the op to a via just added, in the order               }
@@ -2623,6 +2802,9 @@ End;
 { read back (ApplyViaMaskOp); masked counts the vias that took them all,     }
 { property_failures the fields that did not. A bad mask field refuses the op }
 { like a bad number, so no via is left half made.                            }
+{ Optional structure_type per op (#511): the IPC-4761 type, 0 .. 12 or a name}
+{ (Utils.pas ViaStructureCode), written before the mask and read back;      }
+{ typed counts the vias that took it, a miss is a property failure.        }
 Function Lib_AddFootprintVias(Params : String; RequestId : String) : String;
 Var
     UnitsStr, TargetProblem, LibPath, ViasStr, Remaining, Op, F : String;
@@ -2630,7 +2812,8 @@ Var
     PcbLib : IPCB_Library;
     Footprint : IPCB_LibComponent;
     Via : IPCB_Via;
-    Total, Added, Failed, BadSize, BadNumber, Masked, PropFailed, Fails : Integer;
+    Total, Added, Failed, BadSize, BadNumber, Masked, PropFailed, Fails, Typed : Integer;
+    TypeOk : Boolean;
     NumbersOk : Boolean;
 Begin
     UnitsStr := ExtractJsonValue(Params, 'units');
@@ -2694,6 +2877,7 @@ Begin
     BadNumber := 0;
     Masked := 0;
     PropFailed := 0;
+    Typed := 0;
     Remaining := ViasStr;
     PcbBeginEdit(0);
     Try
@@ -2729,6 +2913,16 @@ Begin
             Else
             Begin
                 Inc(Added);
+                F := GetBatchField(Op, 'structure_type');
+                If F <> '' Then
+                Begin
+                    PCBServer.SendMessageToRobots(Via.I_ObjectAddress, c_Broadcast,
+                        PCBM_BeginModify, c_NoEventData);
+                    TypeOk := ViaStructureSet(Via, ViaStructureCode(F));
+                    PCBServer.SendMessageToRobots(Via.I_ObjectAddress, c_Broadcast,
+                        PCBM_EndModify, c_NoEventData);
+                    If TypeOk Then Inc(Typed) Else Inc(PropFailed);
+                End;
                 If ViaMaskFieldsGiven(Op) Then
                 Begin
                     Fails := ApplyViaMaskOp(Via, Op, UnitsStr);
@@ -2746,6 +2940,7 @@ Begin
         '{"added":' + IntToStr(Added) + ',"failed":' + IntToStr(Failed)
         + ',"bad_size":' + IntToStr(BadSize) + ',"bad_number":' + IntToStr(BadNumber)
         + ',"masked":' + IntToStr(Masked)
+        + ',"typed":' + IntToStr(Typed)
         + ',"property_failures":' + IntToStr(PropFailed)
         + ',"total":' + IntToStr(Total) + '}');
 End;
@@ -2969,8 +3164,7 @@ Begin
               refusing to author land patterns at all. Lib_AddFootprintText had the
               full sequence and was the only authoring call that survived a save. }
             PcbLib.Board.AddPCBObject(Pad);
-            PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-                c_Broadcast, PCBM_BoardRegisteration, Pad.I_ObjectAddress);
+            { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
             PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
                 c_Broadcast, PCBM_BoardRegisteration, Pad.I_ObjectAddress);
             Inc(Added);
@@ -3062,8 +3256,7 @@ Begin
           refusing to author land patterns at all. Lib_AddFootprintText had the
           full sequence and was the only authoring call that survived a save. }
         PcbLib.Board.AddPCBObject(Track);
-        PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-            c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
+        { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
         PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
             c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
 
@@ -3217,6 +3410,353 @@ Begin
     Result := ',"keepout":' + BoolToJsonStr(IsKeep) + S;
 End;
 
+{ ---- SOLDER AND PASTE MASK ON A FILL OR A REGION ------------------------- }
+{ Altium's Properties panel gives a fill and a region a Solder Mask          }
+{ Expansion and a Paste Mask Expansion, each none, from the rule or manual   }
+{ with a value. Here they are SolderMaskExpansionMode and                    }
+{ PasteMaskExpansionMode, Altium's TMaskExpansionMode numbers as on pads and }
+{ vias (0 no mask, 1 the rule, 2 manual), and SolderMaskExpansion and        }
+{ PasteMaskExpansion in decimal mils, negative allowed. A pad or a via keeps }
+{ its own routes (PCBGetExtra, PCBGetMask): the caller asks by ObjectId      }
+{ first. Two callers: the generic layer on a board (GetPCBProperty,         }
+{ SetPCBProperty, PCBGeneric.pas) and library.set_footprint_mask on a        }
+{ footprint; here because this unit builds before PCBGeneric.pas.           }
+{                                                                            }
+{ THE MODE GOES IN BEFORE THE VALUE. A value counts only in manual mode, so  }
+{ a value written while the mode is anything else switches the mode to      }
+{ manual first, and in one set string the modes are applied before every    }
+{ other property whatever order the caller gave (ApplySetPropertiesPCB; the  }
+{ library action writes each object's modes first itself). A             }
+{ set string that asks for another mode AND a value for the same mask asks  }
+{ for two things that cannot both hold: the mode is written and the value   }
+{ refused (FillMaskValueContradicted).                                       }
+{                                                                            }
+{ THE VALUE GOES IN THROUGH ITS SetState_ METHOD, NEVER BY ASSIGNMENT. An    }
+{ old library script set the mode on a top-layer fill by assignment, which   }
+{ took, then assigned SolderMaskExpansion, and Altium stopped with an access }
+{ violation; the same assignment on a via faults too (see                    }
+{ PCB_SetViaSoldermaskRelief). The base primitive declares that property     }
+{ read only, which is most likely why. Third-party scripts write the modes   }
+{ with the SetState_ setters on regions, tracks, arcs and pads; the value    }
+{ setter had not been called from a script here before. So every write is   }
+{ in FillMaskWriteMode and FillMaskWriteValue alone and every write is read  }
+{ back: the live test of this change is what settles the route, and if it   }
+{ needs another one, only those two routines change.                         }
+
+{ True for the five names a fill or a region answers here. }
+Function FillMaskProperty(PropName : String) : Boolean;
+Begin
+    Result := (PropName = 'SolderMaskExpansionMode') Or
+        (PropName = 'PasteMaskExpansionMode') Or
+        (PropName = 'SolderMaskExpansion') Or (PropName = 'PasteMaskExpansion') Or
+        (PropName = 'PasteMaskEnabled');
+End;
+
+{ True for the objects whose mask is read and written here. }
+Function FillMaskOwner(Oid : Integer) : Boolean;
+Begin
+    Result := (Oid = eFillObject) Or (Oid = eRegionObject);
+End;
+
+{ True for the paste mask, False for the solder mask. }
+Function FillMaskIsPaste(PropName : String) : Boolean;
+Begin
+    Result := (PropName = 'PasteMaskExpansionMode') Or (PropName = 'PasteMaskExpansion') Or
+        (PropName = 'PasteMaskEnabled');
+End;
+
+{ The mode, Altium's number, or -1 on any other object. A fill through      }
+{ IPCB_Fill and a region through IPCB_Region, never one for the other, by    }
+{ the GetState_ getter third-party scripts read on regions.                  }
+Function FillMaskModeOf(Obj : IPCB_Primitive; Paste : Boolean) : Integer;
+Var
+    Fill : IPCB_Fill;
+    Rgn  : IPCB_Region;
+Begin
+    Result := -1;
+    If Obj.ObjectId = eFillObject Then
+    Begin
+        Fill := Obj;
+        If Paste Then Result := Fill.GetState_PasteMaskExpansionMode;
+        If Not Paste Then Result := Fill.GetState_SolderMaskExpansionMode;
+    End
+    Else If Obj.ObjectId = eRegionObject Then
+    Begin
+        Rgn := Obj;
+        If Paste Then Result := Rgn.GetState_PasteMaskExpansionMode;
+        If Not Paste Then Result := Rgn.GetState_SolderMaskExpansionMode;
+    End;
+End;
+
+{ The value in coordinates, 0 on any other object: the property the base    }
+{ primitive declares, read the way an object inspector script reads it on   }
+{ fills and regions.                                                         }
+Function FillMaskValueOf(Obj : IPCB_Primitive; Paste : Boolean) : TCoord;
+Var
+    Fill : IPCB_Fill;
+    Rgn  : IPCB_Region;
+Begin
+    Result := 0;
+    If Obj.ObjectId = eFillObject Then
+    Begin
+        Fill := Obj;
+        If Paste Then Result := Fill.PasteMaskExpansion;
+        If Not Paste Then Result := Fill.SolderMaskExpansion;
+    End
+    Else If Obj.ObjectId = eRegionObject Then
+    Begin
+        Rgn := Obj;
+        If Paste Then Result := Rgn.PasteMaskExpansion;
+        If Not Paste Then Result := Rgn.SolderMaskExpansion;
+    End;
+End;
+
+{ THE ONE ROUTE FOR THE MODE: the SetState_ setter, as the region builders  }
+{ in the third-party scripts call it.                                        }
+Procedure FillMaskWriteMode(Obj : IPCB_Primitive; Paste : Boolean; M : Integer);
+Var
+    Fill : IPCB_Fill;
+    Rgn  : IPCB_Region;
+Begin
+    If Obj.ObjectId = eFillObject Then
+    Begin
+        Fill := Obj;
+        If Paste Then Fill.SetState_PasteMaskExpansionMode(M);
+        If Not Paste Then Fill.SetState_SolderMaskExpansionMode(M);
+    End
+    Else If Obj.ObjectId = eRegionObject Then
+    Begin
+        Rgn := Obj;
+        If Paste Then Rgn.SetState_PasteMaskExpansionMode(M);
+        If Not Paste Then Rgn.SetState_SolderMaskExpansionMode(M);
+    End;
+End;
+
+{ THE ONE ROUTE FOR THE VALUE: the SetState_ setter, never an assignment to }
+{ the property (see the note above this section). C in coordinates.         }
+Procedure FillMaskWriteValue(Obj : IPCB_Primitive; Paste : Boolean; C : TCoord);
+Var
+    Fill : IPCB_Fill;
+    Rgn  : IPCB_Region;
+Begin
+    If Obj.ObjectId = eFillObject Then
+    Begin
+        Fill := Obj;
+        If Paste Then Fill.SetState_PasteMaskExpansion(C);
+        If Not Paste Then Fill.SetState_SolderMaskExpansion(C);
+    End
+    Else If Obj.ObjectId = eRegionObject Then
+    Begin
+        Rgn := Obj;
+        If Paste Then Rgn.SetState_PasteMaskExpansion(C);
+        If Not Paste Then Rgn.SetState_SolderMaskExpansion(C);
+    End;
+End;
+
+{ THE PASTE MASK HAS AN ON / OFF OF ITS OWN: the tick beside the value in  }
+{ Altium's Properties panel, PasteMaskEnabled. MEASURED on AD 26.12: a      }
+{ paste mask written manual with that tick off read back manual in the     }
+{ session, but the panel showed the tick off and Altium SAVED it as no     }
+{ paste mask (the saved mask record said None and a reopen read mode 0),   }
+{ while a paste on the rule and every solder mask were saved as set. So a  }
+{ manual paste write turns the tick on and reads it back; the tick is also }
+{ read and written by its own name. A fill and a region each through their }
+{ own interface, as the routines above.                                     }
+Function FillMaskPasteOn(Obj : IPCB_Primitive) : Boolean;
+Var
+    Fill : IPCB_Fill;
+    Rgn  : IPCB_Region;
+Begin
+    Result := False;
+    If Obj.ObjectId = eFillObject Then
+    Begin
+        Fill := Obj;
+        Result := Fill.GetState_PasteMaskEnabled;
+    End
+    Else If Obj.ObjectId = eRegionObject Then
+    Begin
+        Rgn := Obj;
+        Result := Rgn.GetState_PasteMaskEnabled;
+    End;
+End;
+
+{ Turns the paste mask tick on (IsOn) or off, through its SetState_ setter. }
+Procedure FillMaskSetPasteOn(Obj : IPCB_Primitive; IsOn : Boolean);
+Var
+    Fill : IPCB_Fill;
+    Rgn  : IPCB_Region;
+Begin
+    If Obj.ObjectId = eFillObject Then
+    Begin
+        Fill := Obj;
+        Fill.SetState_PasteMaskEnabled(IsOn);
+    End
+    Else If Obj.ObjectId = eRegionObject Then
+    Begin
+        Rgn := Obj;
+        Rgn.SetState_PasteMaskEnabled(IsOn);
+    End;
+End;
+
+{ One of the five names as text: a mode as its number, a value in decimal   }
+{ mils, the paste tick true or false; '' on any other object.               }
+Function FillMaskRead(Obj : IPCB_Primitive; PropName : String) : String;
+Var
+    Paste : Boolean;
+Begin
+    Result := '';
+    If Not FillMaskOwner(Obj.ObjectId) Then Exit;
+    If AltiumVersionCode(0) < 2200 Then
+    Begin
+        Result := 'null';
+        Exit;
+    End;
+    Paste := FillMaskIsPaste(PropName);
+    If (PropName = 'SolderMaskExpansionMode') Or (PropName = 'PasteMaskExpansionMode') Then
+        Result := IntToStr(FillMaskModeOf(Obj, Paste))
+    Else If (PropName = 'SolderMaskExpansion') Or (PropName = 'PasteMaskExpansion') Then
+        Result := FloatToJsonStr(CoordToMilsF(FillMaskValueOf(Obj, Paste)))
+    Else If PropName = 'PasteMaskEnabled' Then
+        Result := BoolToJsonStr(FillMaskPasteOn(Obj));
+End;
+
+{ A mode as text: 0, 1 or 2, a whole number. }
+Function FillMaskModeOk(Value : String) : Boolean;
+Var
+    F : Double;
+Begin
+    Result := False;
+    If Not IsFloatStr(Value) Then Exit;
+    F := StrToFloatDef(Value, -1);
+    Result := (Round(F) = F) And (F >= 0) And (F <= 2);
+End;
+
+{ A value as text: decimal mils within 99999 either way. }
+Function FillMaskValueOk(Value : String) : Boolean;
+Var
+    F : Double;
+Begin
+    Result := False;
+    If Not IsFloatStr(Value) Then Exit;
+    F := StrToFloatDef(Value, 0);
+    Result := (F <= 99999) And (F >= -99999);
+End;
+
+{ 1 written and read back, -1 refused or not kept. A mode is 0, 1 or 2 (2  }
+{ is manual, FillMaskModeOk); a value is decimal mils (FillMaskValueOk),    }
+{ written after the mode is switched to manual when it was not, and only    }
+{ reported written when the value AND the manual mode read back. A manual  }
+{ paste (the mode 2, or a paste value) also turns the paste tick on, after }
+{ the mode and before the value, and needs it read back on (see           }
+{ FillMaskPasteOn). PasteMaskEnabled takes true or false. Nothing is       }
+{ written for a value that is refused.                                       }
+Function FillMaskWrite(Obj : IPCB_Primitive; PropName : String; Value : String) : Integer;
+Var
+    Paste, Want : Boolean;
+    M : Integer;
+    C, Back : TCoord;
+    W : String;
+Begin
+    Result := -1;
+    If Not FillMaskOwner(Obj.ObjectId) Then Exit;
+    If AltiumVersionCode(0) < 2200 Then Exit;
+    Paste := FillMaskIsPaste(PropName);
+    If PropName = 'PasteMaskEnabled' Then
+    Begin
+        W := LowerCase(Trim(Value));
+        If (W <> 'true') And (W <> 'false') Then Exit;
+        Want := W = 'true';
+        FillMaskSetPasteOn(Obj, Want);
+        If FillMaskPasteOn(Obj) = Want Then Result := 1;
+        Exit;
+    End;
+    If (PropName = 'SolderMaskExpansionMode') Or (PropName = 'PasteMaskExpansionMode') Then
+    Begin
+        If Not FillMaskModeOk(Value) Then Exit;
+        M := Round(StrToFloatDef(Value, 0));
+        FillMaskWriteMode(Obj, Paste, M);
+        If FillMaskModeOf(Obj, Paste) <> M Then Exit;
+        If Paste And (M = 2) Then
+        Begin
+            FillMaskSetPasteOn(Obj, True);
+            If Not FillMaskPasteOn(Obj) Then Exit;
+        End;
+        Result := 1;
+        Exit;
+    End;
+    If (PropName <> 'SolderMaskExpansion') And (PropName <> 'PasteMaskExpansion') Then Exit;
+    If Not FillMaskValueOk(Value) Then Exit;
+    C := MilsToCoordF(StrToFloatDef(Value, 0));
+    { The mode first: a value counts only in manual (2). }
+    If FillMaskModeOf(Obj, Paste) <> 2 Then
+    Begin
+        FillMaskWriteMode(Obj, Paste, 2);
+        If FillMaskModeOf(Obj, Paste) <> 2 Then Exit;
+    End;
+    If Paste And (Not FillMaskPasteOn(Obj)) Then
+    Begin
+        FillMaskSetPasteOn(Obj, True);
+        If Not FillMaskPasteOn(Obj) Then Exit;
+    End;
+    FillMaskWriteValue(Obj, Paste, C);
+    Back := FillMaskValueOf(Obj, Paste);
+    If (Abs(Back - C) <= 1) And (FillMaskModeOf(Obj, Paste) = 2) Then Result := 1;
+End;
+
+{ True when a set string asked, for the same mask, for a mode other than    }
+{ manual (SolderModeAsked / PasteModeAsked, '' when it asked for none) and  }
+{ PropName is that mask's value: the value is then refused, not written.    }
+Function FillMaskValueContradicted(PropName : String; SolderModeAsked : String;
+    PasteModeAsked : String) : Boolean;
+Begin
+    Result := False;
+    If PropName = 'SolderMaskExpansion' Then
+        Result := (SolderModeAsked <> '') And (StrToFloatDef(Trim(SolderModeAsked), -1) <> 2)
+    Else If PropName = 'PasteMaskExpansion' Then
+        Result := (PasteModeAsked <> '') And (StrToFloatDef(Trim(PasteModeAsked), -1) <> 2);
+End;
+
+{ A mode by the name the library tool gives it: none, rule or manual; the }
+{ number when Altium answers another.                                      }
+Function FillMaskModeName(M : Integer) : String;
+Begin
+    If M = 0 Then Result := 'none'
+    Else If M = 1 Then Result := 'rule'
+    Else If M = 2 Then Result := 'manual'
+    Else Result := IntToStr(M);
+End;
+
+{ A coordinate length as JSON, in mm or in mils. }
+Function FillMaskLenJson(C : TCoord; InMM : Boolean) : String;
+Begin
+    If InMM Then Result := FloatToJsonStr(CoordToMM(C))
+    Else Result := FloatToJsonStr(CoordToMilsF(C));
+End;
+
+{ A fill's or a region's mask fields with a leading comma: solder_mode and  }
+{ paste_mode by name, paste_enabled (the paste tick, see FillMaskPasteOn),  }
+{ solder_expansion and paste_expansion in mils, or                           }
+{ with InMM in mm under _mm names (the footprint reader's unit). '' on any   }
+{ other object, or when a read raised.                                      }
+Function FillMaskFieldsJson(Obj : IPCB_Primitive; InMM : Boolean) : String;
+Var
+    Suffix : String;
+Begin
+    Result := '';
+    If Not FillMaskOwner(Obj.ObjectId) Then Exit;
+    If AltiumVersionCode(0) < 2200 Then Exit;
+    If InMM Then Suffix := '_mm' Else Suffix := '';
+    Try
+        Result := ',"solder_mode":"' + FillMaskModeName(FillMaskModeOf(Obj, False)) + '"'
+            + ',"solder_expansion' + Suffix + '":' + FillMaskLenJson(FillMaskValueOf(Obj, False), InMM)
+            + ',"paste_mode":"' + FillMaskModeName(FillMaskModeOf(Obj, True)) + '"'
+            + ',"paste_expansion' + Suffix + '":' + FillMaskLenJson(FillMaskValueOf(Obj, True), InMM)
+            + ',"paste_enabled":' + BoolToJsonStr(FillMaskPasteOn(Obj));
+    Except
+        Result := '';
+    End;
+End;
+
 { Batch track authoring: same shape as Lib_AddFootprintPads. A `tracks` array }
 { (~~ / ; / = separators) -- silkscreen outline + assembly outline in one IPC }
 { round-trip instead of one-per-segment. Per-track fields: x1,y1,x2,y2,width, }
@@ -3333,8 +3873,7 @@ Begin
               refusing to author land patterns at all. Lib_AddFootprintText had the
               full sequence and was the only authoring call that survived a save. }
             PcbLib.Board.AddPCBObject(Track);
-            PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-                c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
+            { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
             PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
                 c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
             Inc(Added);
@@ -3863,8 +4402,7 @@ Begin
 
             Footprint.AddPCBObject(Region);
             PcbLib.Board.AddPCBObject(Region);
-            PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-                c_Broadcast, PCBM_BoardRegisteration, Region.I_ObjectAddress);
+            { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
             PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
                 c_Broadcast, PCBM_BoardRegisteration, Region.I_ObjectAddress);
             Inc(Added);
@@ -3884,6 +4422,228 @@ Begin
         + ',"bad_keepouts":' + IntToStr(BadKeepouts)
         + ',"unknown_layers":"' + EscapeJsonString(BadLayers) + '"'
         + ',"total":' + IntToStr(OpCount) + '}');
+End;
+
+{ A region on Layer from a points / arcs payload as Lib_AddFootprintRegions }
+{ reads it, relative to the footprint origin. Nil when it cannot be made.  }
+Function LibOutlineRegion(Layer : TLayer; PointsStr, ArcsStr, UnitsStr : String;
+    OrgX, OrgY : TCoord) : IPCB_Region;
+Var
+    Region : IPCB_Region;
+    Contour : IPCB_Contour;
+    Seg : TPolySegment;
+    Xs, Ys : TStringList;
+    I, NPts : Integer;
+Begin
+    Result := Nil;
+    Region := PCBServer.PCBObjectFactory(eRegionObject, eNoDimension, eCreate_Default);
+    If Region = Nil Then Exit;
+    Region.Layer := Layer;
+    Xs := TStringList.Create;
+    Ys := TStringList.Create;
+    Try
+        RegionPointsSplit(PointsStr, Xs, Ys);
+        NPts := Xs.Count;
+        If NPts >= 3 Then
+        Begin
+            If ArcsStr = '' Then
+            Begin
+                Contour := Region.MainContour.Replicate;
+                Contour.Count := NPts;
+                For I := 1 To NPts Do
+                Begin
+                    Contour.X[I] := OrgX + CoordFromUnits(StrToFloatDef(Xs[I - 1], 0), UnitsStr);
+                    Contour.Y[I] := OrgY + CoordFromUnits(StrToFloatDef(Ys[I - 1], 0), UnitsStr);
+                End;
+                Region.SetOutlineContour(Contour);
+            End
+            Else
+            Begin
+                For I := 1 To NPts Do
+                Begin
+                    Seg := TPolySegment;
+                    Seg.vx := OrgX + CoordFromUnits(StrToFloatDef(Xs[I - 1], 0), UnitsStr);
+                    Seg.vy := OrgY + CoordFromUnits(StrToFloatDef(Ys[I - 1], 0), UnitsStr);
+                    If RegionArcField(ArcsStr, I, 0) <> '' Then
+                    Begin
+                        Seg.Kind := ePolySegmentArc;
+                        Seg.cx := OrgX + CoordFromUnits(StrToFloatDef(RegionArcField(ArcsStr, I, 0), 0), UnitsStr);
+                        Seg.cy := OrgY + CoordFromUnits(StrToFloatDef(RegionArcField(ArcsStr, I, 1), 0), UnitsStr);
+                        Seg.Radius := CoordFromUnits(StrToFloatDef(RegionArcField(ArcsStr, I, 2), 0), UnitsStr);
+                        Seg.Angle1 := StrToFloatDef(RegionArcField(ArcsStr, I, 3), 0);
+                        Seg.Angle2 := StrToFloatDef(RegionArcField(ArcsStr, I, 4), 0);
+                    End
+                    Else
+                        Seg.Kind := ePolySegmentLine;
+                    Region.ShapeSegmentCount := I;
+                    Region.ShapeSegments[I - 1] := Seg;
+                End;
+                Region.UpdateContourFromShape(True);
+            End;
+            Result := Region;
+        End;
+    Finally
+        Xs.Free;
+        Ys.Free;
+    End;
+End;
+
+{ How many arc edges a custom pad's shape on Layer holds, read from the     }
+{ shape the pad keeps. -1 when it cannot be read.                          }
+Function PadShapeArcEdges(Pad : IPCB_Pad; Layer : TLayer) : Integer;
+Var
+    Shape : IPCB_Region;
+    I : Integer;
+Begin
+    Result := -1;
+    Try
+        Shape := Pad.GetState_RegionShapeOnLayer(Layer);
+        If Shape = Nil Then Exit;
+        Result := 0;
+        For I := 0 To Shape.ShapeSegmentCount - 1 Do
+            If Shape.ShapeSegments[I].Kind = ePolySegmentArc Then
+                Inc(Result);
+    Except
+        Result := -1;
+    End;
+End;
+
+{ Pads whose copper is an outline: Altium's custom pad shape. Each pad is  }
+{ an SMD pad on its layer at x, y, or with hole_size a thru-hole pad on    }
+{ the multi-layer, and the region drawn from its points becomes its shape  }
+{ through LinkCustomShape. Each is read back: whether the pad holds a      }
+{ custom shape, what its top shape reads, its layer, its hole and how many }
+{ arc edges its shape kept.                                                }
+Function Lib_AddFootprintCustomPads(Params : String; RequestId : String) : String;
+Var
+    PadsStr, Remaining, Op, LayerStr, UnitsStr, TargetProblem, Rows, Note : String;
+    PcbLib : IPCB_Library;
+    Footprint : IPCB_LibComponent;
+    Pad : IPCB_Pad;
+    Region : IPCB_Region;
+    Layer : TLayer;
+    OrgX, OrgY : TCoord;
+    Rect : TCoordRect;
+    Added, Failed, Custom : Integer;
+    HasCustom : Boolean;
+    HoleSize : Double;
+Begin
+    UnitsStr := ExtractJsonValue(Params, 'units');
+    If UnitsProblem(UnitsStr) <> '' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_UNITS', UnitsProblem(UnitsStr));
+        Exit;
+    End;
+    PadsStr := ExtractJsonValue(Params, 'pads');
+    If PadsStr = '' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'MISSING_PARAM', 'pads is required');
+        Exit;
+    End;
+    PcbLib := PCBServer.GetCurrentPCBLibrary;
+    If PcbLib = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_PCBLIB', 'No PCB library is active');
+        Exit;
+    End;
+    Footprint := PcbLibTarget(PcbLib, ExtractJsonValue(Params, 'footprint_name'), TargetProblem);
+    If Footprint = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_FOOTPRINT', TargetProblem);
+        Exit;
+    End;
+    OrgX := FootprintOriginX(Footprint);
+    OrgY := FootprintOriginY(Footprint);
+    Added := 0;
+    Failed := 0;
+    Custom := 0;
+    Rows := '';
+    Remaining := PadsStr;
+    PcbBeginEdit(0);
+    Try
+        While True Do
+        Begin
+            Op := NextBatchOp(Remaining);
+            If Op = '' Then Break;
+            LayerStr := GetBatchField(Op, 'layer');
+            If LayerStr = '' Then Layer := eTopLayer
+            Else Layer := ResolveLayerId(PcbLib.Board, LayerStr);
+            If Layer = eNoLayer Then
+            Begin
+                Inc(Failed);
+                Continue;
+            End;
+            Region := LibOutlineRegion(Layer, GetBatchField(Op, 'points'),
+                GetBatchField(Op, 'arcs'), UnitsStr, OrgX, OrgY);
+            If Region = Nil Then
+            Begin
+                Inc(Failed);
+                Continue;
+            End;
+            Pad := PCBServer.PCBObjectFactory(ePadObject, eNoDimension, eCreate_Default);
+            If Pad = Nil Then
+            Begin
+                Inc(Failed);
+                Continue;
+            End;
+            Pad.Name := GetBatchField(Op, 'designator');
+            Pad.X := OrgX + CoordFromUnits(StrToFloatDef(GetBatchField(Op, 'x'), 0), UnitsStr);
+            Pad.Y := OrgY + CoordFromUnits(StrToFloatDef(GetBatchField(Op, 'y'), 0), UnitsStr);
+            HoleSize := StrToFloatDef(GetBatchField(Op, 'hole_size'), 0);
+            Rect := Region.BoundingRectangle;
+            Pad.TopXSize := Rect.Right - Rect.Left;
+            Pad.TopYSize := Rect.Top - Rect.Bottom;
+            Pad.TopShape := eRectangular;
+            If HoleSize > 0 Then
+            Begin
+                Pad.Layer := eMultiLayer;
+                Pad.HoleSize := CoordFromUnits(HoleSize, UnitsStr);
+                Pad.MidXSize := Pad.TopXSize;
+                Pad.MidYSize := Pad.TopYSize;
+                Pad.BotXSize := Pad.TopXSize;
+                Pad.BotYSize := Pad.TopYSize;
+            End
+            Else
+            Begin
+                Pad.HoleSize := 0;
+                Pad.Layer := Layer;
+            End;
+            Footprint.AddPCBObject(Pad);
+            PcbLib.Board.AddPCBObject(Pad);
+            PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
+                c_Broadcast, PCBM_BoardRegisteration, Pad.I_ObjectAddress);
+            Note := '';
+            PCBServer.SendMessageToRobots(Pad.I_ObjectAddress, c_Broadcast, PCBM_BeginModify, c_NoEventData);
+            Try
+                Pad.LinkCustomShape(Region);
+            Except
+                Note := 'LinkCustomShape raised';
+            End;
+            PCBServer.SendMessageToRobots(Pad.I_ObjectAddress, c_Broadcast, PCBM_EndModify, c_NoEventData);
+            HasCustom := False;
+            Try
+                HasCustom := Pad.HasCustomShapes;
+            Except
+                Note := Note + ' HasCustomShapes raised';
+            End;
+            If HasCustom Then Inc(Custom);
+            Inc(Added);
+            If Rows <> '' Then Rows := Rows + ',';
+            Rows := Rows + '{"designator":"' + EscapeJsonString(Pad.Name) + '"'
+                + ',"custom":' + BoolToJsonStr(HasCustom)
+                + ',"top_shape":' + IntToStr(Pad.TopShape)
+                + ',"layer":"' + EscapeJsonString(Layer2String(Pad.Layer)) + '"'
+                + ',"hole":' + FloatToJsonStr(CoordToUnits(Pad.HoleSize, UnitsStr))
+                + ',"arc_edges":' + IntToStr(PadShapeArcEdges(Pad, Layer))
+                + ',"note":"' + EscapeJsonString(Trim(Note)) + '"}';
+        End;
+    Finally
+        PcbEndEdit(0);
+    End;
+    MarkDocDirtyByPath(PcbLib.Board.FileName);
+    Result := BuildSuccessResponse(RequestId,
+        '{"added":' + IntToStr(Added) + ',"failed":' + IntToStr(Failed)
+        + ',"custom":' + IntToStr(Custom) + ',"pads":[' + Rows + ']}');
 End;
 
 { Lib_AddFootprintFills - rectangular fills in a PcbLib footprint, in one     }
@@ -4024,8 +4784,7 @@ Begin
 
             Footprint.AddPCBObject(Fill);
             PcbLib.Board.AddPCBObject(Fill);
-            PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-                c_Broadcast, PCBM_BoardRegisteration, Fill.I_ObjectAddress);
+            { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
             PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
                 c_Broadcast, PCBM_BoardRegisteration, Fill.I_ObjectAddress);
             Inc(Added);
@@ -4363,8 +5122,7 @@ Begin
           refusing to author land patterns at all. Lib_AddFootprintText had the
           full sequence and was the only authoring call that survived a save. }
         PcbLib.Board.AddPCBObject(Arc);
-        PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-            c_Broadcast, PCBM_BoardRegisteration, Arc.I_ObjectAddress);
+        { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
         PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
             c_Broadcast, PCBM_BoardRegisteration, Arc.I_ObjectAddress);
 
@@ -4546,8 +5304,7 @@ Begin
         { primitive until a save+reload.                                    }
         Footprint.AddPCBObject(Text);
         Board.AddPCBObject(Text);
-        PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-            c_Broadcast, PCBM_BoardRegisteration, Text.I_ObjectAddress);
+        { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
         PCBServer.SendMessageToRobots(Board.I_ObjectAddress,
             c_Broadcast, PCBM_BoardRegisteration, Text.I_ObjectAddress);
     Finally
@@ -4657,6 +5414,178 @@ Begin
         ',"current":"' + EscapeJsonString(CurName) + '"' +
         ',"footprints":' + FpsJson + '}';
     Result := BuildSuccessResponse(RequestId, RespJson);
+End;
+
+{..............................................................................}
+{ Lib_BodiesToGeneric - give the extruded, cylinder and sphere 3D bodies of a }
+{ PcbLib's footprints a generic (STEP) model of the same shape, through       }
+{ IPCB_Model.I_ReplicateToGeneric. Each body keeps its place; only its model  }
+{ changes, and the model type is read back. The library is not saved.        }
+{ Params: library_path (default the focused PcbLib), footprint (exact name,  }
+{ default every footprint), dry_run ("true": count only).                    }
+{..............................................................................}
+Function Lib_BodiesToGeneric(Params : String; RequestId : String) : String;
+Var
+    LibPath, FocusedPath, Wanted, FpName, RowsJson, Problem : String;
+    DryRun : Boolean;
+    Workspace : IWorkspace;
+    Doc : IDocument;
+    PcbLib : IPCB_Library;
+    Iter : IPCB_LibraryIterator;
+    Footprint : IPCB_LibComponent;
+    GrpIter : IPCB_GroupIterator;
+    Prim : IPCB_Primitive;
+    Body : IPCB_ComponentBody;
+    Model, Generic : IPCB_Model;
+    Before, After, Footprints, Bodies, Converted, Failed, Already, NoModel : Integer;
+    FpBodies, FpConverted, WouldConvert : Integer;
+    FpKey : String;
+Begin
+    LibPath := ExtractJsonValue(Params, 'library_path');
+    Wanted := ExtractJsonValue(Params, 'footprint');
+    DryRun := LowerCase(ExtractJsonValue(Params, 'dry_run')) = 'true';
+    Workspace := GetWorkspace;
+    If Workspace = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_WORKSPACE', 'No workspace');
+        Exit;
+    End;
+    FocusedPath := '';
+    Doc := Workspace.DM_FocusedDocument;
+    If Doc <> Nil Then Try FocusedPath := CanonicalPathValue('path', Doc.DM_FullPath); Except End;
+    If LibPath = '' Then LibPath := FocusedPath;
+    If LibPath = '' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_LIBRARY',
+            'No library is active and library_path was not supplied');
+        Exit;
+    End;
+    If (FocusedPath = '') Or (UpperCase(FocusedPath) <> UpperCase(LibPath)) Then
+    Begin
+        ResetParameters;
+        AddStringParameter('ObjectKind', 'Document');
+        AddStringParameter('FileName', LibPath);
+        RunProcess('WorkspaceManager:OpenObject');
+    End;
+    PcbLib := PCBServer.GetCurrentPCBLibrary;
+    If PcbLib = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_PCBLIB',
+            'Failed to focus PCB library at ' + LibPath);
+        Exit;
+    End;
+
+    Footprints := 0; Bodies := 0; Converted := 0; Failed := 0;
+    Already := 0; NoModel := 0; WouldConvert := 0;
+    If DryRun Then FpKey := 'would_convert' Else FpKey := 'converted';
+    RowsJson := '';
+    If Not DryRun Then
+    Begin
+        PcbBeginEdit(0);
+    End;
+    Iter := PcbLib.LibraryIterator_Create;
+    Try
+        Footprint := Iter.FirstPCBObject;
+        While Footprint <> Nil Do
+        Begin
+            FpName := '';
+            Try FpName := Footprint.Name; Except End;
+            If (Wanted = '') Or (UpperCase(Wanted) = UpperCase(FpName)) Then
+            Begin
+                Inc(Footprints);
+                FpBodies := 0;
+                FpConverted := 0;
+                Problem := '';
+                GrpIter := Footprint.GroupIterator_Create;
+                Try
+                    GrpIter.AddFilter_ObjectSet(MkSet(eComponentBodyObject));
+                    Prim := GrpIter.FirstPCBObject;
+                    While Prim <> Nil Do
+                    Begin
+                        Inc(Bodies);
+                        Inc(FpBodies);
+                        Body := Prim;
+                        Model := Nil;
+                        Try Model := Body.Model; Except Model := Nil; End;
+                        If Model = Nil Then Inc(NoModel)
+                        Else
+                        Begin
+                            Before := -1;
+                            Try Before := Model.ModelType; Except End;
+                            If Before = 1 Then Inc(Already)
+                            Else If Not DryRun Then
+                            Begin
+                                Generic := Nil;
+                                Try Generic := Model.I_ReplicateToGeneric; Except Generic := Nil; End;
+                                After := -1;
+                                If Generic <> Nil Then
+                                Begin
+                                    Try
+                                        Body.BeginModify;
+                                        Body.SetModel(Generic);
+                                        Body.EndModify;
+                                    Except
+                                        Problem := 'SetModel raised';
+                                    End;
+                                    Try After := Body.Model.ModelType; Except After := -1; End;
+                                End
+                                Else Problem := 'I_ReplicateToGeneric gave nothing';
+                                If After = 1 Then
+                                Begin
+                                    Inc(Converted);
+                                    Inc(FpConverted);
+                                End
+                                Else
+                                Begin
+                                    Inc(Failed);
+                                    If Problem = '' Then Problem := 'model type ' + IntToStr(After) + ' after SetModel';
+                                End;
+                            End
+                            Else
+                            Begin
+                                Inc(FpConverted);
+                                Inc(WouldConvert);
+                            End;
+                        End;
+                        Prim := GrpIter.NextPCBObject;
+                    End;
+                Finally
+                    Footprint.GroupIterator_Destroy(GrpIter);
+                End;
+                If FpBodies > 0 Then
+                Begin
+                    If RowsJson <> '' Then RowsJson := RowsJson + ',';
+                    RowsJson := RowsJson + '{"footprint":"' + EscapeJsonString(FpName) + '"'
+                        + ',"bodies":' + IntToStr(FpBodies)
+                        + ',"' + FpKey + '":' + IntToStr(FpConverted)
+                        + ',"problem":"' + EscapeJsonString(Problem) + '"}';
+                End;
+            End;
+            Footprint := Iter.NextPCBObject;
+        End;
+    Finally
+        PcbLib.LibraryIterator_Destroy(Iter);
+    End;
+    If Not DryRun Then
+    Begin
+        PcbEndEdit(0);
+        If Converted > 0 Then
+        Begin
+            Try PcbLib.Board.ViewManager_FullUpdate; Except End;
+            MarkDocDirtyByPath(LibPath);
+        End;
+    End;
+    Result := BuildSuccessResponse(RequestId,
+        '{"library_path":"' + EscapeJsonString(LibPath) + '"'
+        + ',"dry_run":' + BoolToJsonStr(DryRun)
+        + ',"footprints":' + IntToStr(Footprints)
+        + ',"bodies":' + IntToStr(Bodies)
+        + ',"already_generic":' + IntToStr(Already)
+        + ',"without_model":' + IntToStr(NoModel)
+        + ',"converted":' + IntToStr(Converted)
+        + ',"would_convert":' + IntToStr(WouldConvert)
+        + ',"failed":' + IntToStr(Failed)
+        + ',"per_footprint":[' + RowsJson + ']}');
 End;
 
 { Lib_GetFootprintPads - Read the pad geometry of one footprint in the active }
@@ -5944,8 +6873,7 @@ Begin
                             Desig.Width := MilsToCoordF(WidthMils);
                             Footprint.AddPCBObject(Desig);
                             Board.AddPCBObject(Desig);
-                            PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-                                c_Broadcast, PCBM_BoardRegisteration, Desig.I_ObjectAddress);
+                            { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
                             PCBServer.SendMessageToRobots(Board.I_ObjectAddress,
                                 c_Broadcast, PCBM_BoardRegisteration, Desig.I_ObjectAddress);
                             Inc(CreatedCount);
@@ -6586,8 +7514,7 @@ Begin
                   name. Audit by the AddPCBObject call, not by what the
                   handler is called. }
                 PcbLib.Board.AddPCBObject(Body);
-                PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-                    c_Broadcast, PCBM_BoardRegisteration, Body.I_ObjectAddress);
+                { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
                 PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
                     c_Broadcast, PCBM_BoardRegisteration, Body.I_ObjectAddress);
 
@@ -7831,6 +8758,11 @@ End;
 
 {..............................................................................}
 { Batch Rename Components                                                      }
+{                                                                              }
+{ A line whose new name is still held by another symbol waits until the other }
+{ lines have run, so A to B with B to C works in either order. What still     }
+{ waits when a pass renames nothing is reported as failed: a name taken for   }
+{ good, or a swap, which needs a third name.                                  }
 {..............................................................................}
 
 Function Lib_BatchRename(Params : String; RequestId : String) : String;
@@ -7843,8 +8775,10 @@ Var
     ServerDoc : IServerDocument;
     F : TextFile;
     Line, OldName, NewName, FailReasons : String;
-    PipePos : Integer;
+    PipePos, I : Integer;
     Renamed, Failed, LineNum : Integer;
+    Waiting : TStringList;
+    Progress : Boolean;
 Begin
     FailReasons := '';
     LibPath := ExtractJsonValue(Params, 'library_path');
@@ -7901,6 +8835,7 @@ Begin
     Renamed := 0;
     Failed := 0;
     LineNum := 0;
+    Waiting := TStringList.Create;
 
     // Begin modification block
     SchBeginEdit(SchLib, '');
@@ -7912,8 +8847,20 @@ Begin
             Begin
                 ReadLn(F, Line);
                 Inc(LineNum);
+                If Line <> '' Then Waiting.Add(Line);
+            End;
+        Finally
+            CloseFile(F);
+        End;
 
-                If Line = '' Then Continue;
+        Progress := True;
+        While Progress And (Waiting.Count > 0) Do
+        Begin
+            Progress := False;
+            I := 0;
+            While I < Waiting.Count Do
+            Begin
+                Line := Waiting.Strings[I];
 
                 // Parse: OldName|NewName
                 PipePos := Pos('|', Line);
@@ -7921,6 +8868,7 @@ Begin
                 Begin
                     Inc(Failed);
                     AddFailReason(FailReasons, Line, 'no | separator on the line');
+                    Waiting.Delete(I);
                     Continue;
                 End;
                 { Trim both. The batch file is written from Python and used to }
@@ -7935,6 +8883,7 @@ Begin
                 Begin
                     Inc(Failed);
                     AddFailReason(FailReasons, OldName, 'the new name is empty');
+                    Waiting.Delete(I);
                     Continue;
                 End;
 
@@ -7944,6 +8893,13 @@ Begin
                     Inc(Failed);
                     AddFailReason(FailReasons, OldName,
                         'no component with that library reference');
+                    Waiting.Delete(I);
+                    Continue;
+                End;
+
+                If LibNameTaken(SchLib, NewName, Component) Then
+                Begin
+                    Inc(I);
                     Continue;
                 End;
 
@@ -7951,14 +8907,29 @@ Begin
                 SchLib.RemoveSchComponent(Component);
                 Component.LibReference := NewName;
                 SchLib.AddSchComponent(Component);
+                Component.LibReference := NewName;
+                { The symbol made last is also found by the name it had then. }
+                RememberLibComponent(SchLib, Component, NewName);
                 Inc(Renamed);
+                Progress := True;
+                Waiting.Delete(I);
             End;
-        Finally
-            CloseFile(F);
+        End;
+
+        For I := 0 To Waiting.Count - 1 Do
+        Begin
+            Line := Waiting.Strings[I];
+            PipePos := Pos('|', Line);
+            Inc(Failed);
+            AddFailReason(FailReasons, Trim(Copy(Line, 1, PipePos - 1)),
+                'another symbol is already named "'
+                + Trim(Copy(Line, PipePos + 1, Length(Line)))
+                + '" (case is ignored)');
         End;
     Finally
         // End modification block - commit changes
         SchEndEdit(SchLib, 'Edit');
+        Waiting.Free;
     End;
 
     SchLib.GraphicallyInvalidate;
@@ -8818,6 +9789,7 @@ Begin
             Exit;
         End;
         SchBeginEdit(DestLib, '');
+        ForgetLibComponent(DestLib, Existing);
         DestLib.RemoveSchComponent(Existing);
         SchEndEdit(DestLib, 'Edit');
         Overwrote := True;
@@ -8949,6 +9921,8 @@ Var
     Rotation, OwnerPartId : Integer;
     X, Y, Length : Double;
     Hidden, OwnerExplicit, ViaLib : Boolean;
+    ModeStr, ModeRefused : String;
+    PinMode, ModeCount : Integer;
     SchLib : ISch_Lib;
     Component : ISch_Component;
     Pin : ISch_Pin;
@@ -8980,6 +9954,9 @@ Begin
     Failed := 0;
     OpCount := 0;
     Remaining := PinsStr;
+    ModeRefused := '';
+    ModeCount := 1;
+    Try ModeCount := Component.DisplayModeCount; Except ModeCount := 1; End;
 
     SchBeginEdit(SchLib, '');
     Try
@@ -8990,6 +9967,19 @@ Begin
             OpCount := OpCount + 1;
             Designator := GetBatchField(Op, 'designator');
             Name := GetBatchField(Op, 'name');
+            { display_mode puts the pin in that display mode of the symbol: }
+            { 0 the normal one, 1 the first alternate. Left out, the pin    }
+            { goes where it always went. A mode the symbol does not have    }
+            { fails that pin before it is made.                             }
+            ModeStr := GetBatchField(Op, 'display_mode');
+            PinMode := StrToIntDef(ModeStr, -1);
+            If (ModeStr <> '') And ((PinMode < 0) Or (PinMode >= ModeCount)) Then
+            Begin
+                Inc(Failed);
+                If ModeRefused <> '' Then ModeRefused := ModeRefused + ', ';
+                ModeRefused := ModeRefused + Designator;
+                Continue;
+            End;
             X := StrToFloatDef(GetBatchField(Op, 'x'), 0);
             Y := StrToFloatDef(GetBatchField(Op, 'y'), 0);
             Length := StrToFloatDef(GetBatchField(Op, 'length'), 200);
@@ -9060,6 +10050,10 @@ Begin
             End
             Else
                 SetOwnerPart(Pin, Component);
+            If ModeStr <> '' Then
+            Begin
+                Try Pin.OwnerPartDisplayMode := PinMode; Except NoteWriteFailed('pin OwnerPartDisplayMode'); End;
+            End;
 
             ViaLib := AddLibSymbolPrim(SchLib, Component, Pin);
             Inc(Added);
@@ -9071,9 +10065,13 @@ Begin
     MarkLibDirty(SchLib);
     Try SchLib.GraphicallyInvalidate; Except End;
 
+    If ModeRefused <> '' Then
+        ModeRefused := ',' + JsonStr('display_mode_refused', ModeRefused) + ','
+            + JsonInt('display_mode_count', ModeCount);
     Result := BuildSuccessResponse(RequestId,
         '{"added":' + IntToStr(Added) + ',"failed":' + IntToStr(Failed)
-        + ',"total":' + IntToStr(OpCount) + ',"shown":' + BoolToJsonStr(ViaLib) + '}');
+        + ',"total":' + IntToStr(OpCount) + ',"shown":' + BoolToJsonStr(ViaLib)
+        + ModeRefused + '}');
 End;
 
 {..............................................................................}
@@ -9395,7 +10393,9 @@ Begin
     FocusedPath := '';
     Doc := Workspace.DM_FocusedDocument;
     If Doc <> Nil Then
-        Try FocusedPath := CanonicalPathValue('path', Doc.DM_FullPath); Except End;
+        { The library file itself: a free library reports a bare name,  }
+        { and a refresh below saves and reopens what this path names.   }
+        Try FocusedPath := CanonicalPathValue('path', DocFullPath(Doc)); Except End;
 
     If LibPath = '' Then LibPath := FocusedPath;
     If LibPath = '' Then
@@ -11103,12 +12103,11 @@ Begin
     Begin
         Try
             If IntegratedLibraryManager.AvailableLibraryPath(I) = LibPath Then
-            Begin
                 Result := IntegratedLibraryManager.AvailableLibraryType(I);
-                Break;
-            End;
         Except
         End;
+        { A Break inside the Try would not leave the loop. }
+        If Result <> -1 Then Break;
     End;
 End;
 
@@ -11690,6 +12689,7 @@ Begin
     End;
 
     SchBeginEdit(SchLib, '');
+    ForgetLibComponent(SchLib, Component);
     SchLib.RemoveSchComponent(Component);
     SchEndEdit(SchLib, 'Delete component');
     MarkLibDirty(SchLib);
@@ -11778,8 +12778,7 @@ Begin
     { In memory only: the reopening lookup would close SchLib under us, and }
     { the rename would land on a component in a closed document. See       }
     { FindLibComponentInMemory.                                             }
-    Existing := FindLibComponentInMemory(SchLib, NewName);
-    If (Existing <> Nil) And (Existing <> Component) Then
+    If LibNameTaken(SchLib, NewName, Component) Then
     Begin
         Result := BuildErrorResponse(RequestId, 'NAME_EXISTS',
             'A different component named "' + NewName + '" already exists in ' + LibPath);
@@ -12891,7 +13890,11 @@ Begin
         NewComp.LibReference := Name;
 
         SchBeginEdit(DestLib, '');
-        If Existing <> Nil Then Try DestLib.RemoveSchComponent(Existing); Except End;
+        If Existing <> Nil Then
+        Begin
+            ForgetLibComponent(DestLib, Existing);
+            Try DestLib.RemoveSchComponent(Existing); Except End;
+        End;
         DestLib.AddSchComponent(NewComp);
         { REGISTER IT IN THE DESTINATION, or the move does not reach disk.
           Same defect as the copy path: the component is added to a library
@@ -12908,6 +13911,7 @@ Begin
         If DeleteFromSource Then
         Begin
             SchBeginEdit(SourceLib, '');
+            ForgetLibComponent(SourceLib, SourceComp);
             Try SourceLib.RemoveSchComponent(SourceComp); Except End;
             SchEndEdit(SourceLib, 'Move component');
         End;
@@ -13301,13 +14305,46 @@ Begin
     Else If State = eCacheInvalid Then Result := 'invalid';
 End;
 
+{ The shape a pad holds of its own on one mask or paste layer: expansion  }
+{ when it has none (eNoShape), so the opening is the copper grown by the }
+{ expansion; otherwise the shape, which Altium draws instead of the      }
+{ copper outline and which no expansion value changes.                   }
+Function PadOpeningShapeName(Pad : IPCB_Pad; Layer : Integer) : String;
+Var
+    S : Integer;
+Begin
+    Result := 'unknown';
+    { AD21 has no verified mask-layer shape reader. }
+    If AltiumVersionCode(0) < 2200 Then Exit;
+    Try
+        S := Pad.StackShapeOnLayer[Layer];
+        If S = eRounded Then Result := 'round'
+        Else If S = eNoShape Then Result := 'expansion'
+        Else If S = eRectangular Then Result := 'rectangular'
+        Else If S = eOctagonal Then Result := 'octagonal'
+        Else If S = eRoundedRectangular Then Result := 'roundrect'
+        Else If ShapeIsCustom(S) Then Result := 'custom';
+    Except End;
+End;
+
+{ The four openings of a pad as reply fields: mask_shape and paste_shape, }
+{ each with its top and bottom side.                                     }
+Function PadOpeningShapesJson(Pad : IPCB_Pad) : String;
+Begin
+    Result := ',"mask_shape":{"top":"' + PadOpeningShapeName(Pad, eTopSolder)
+        + '","bottom":"' + PadOpeningShapeName(Pad, eBottomSolder) + '"}'
+        + ',"paste_shape":{"top":"' + PadOpeningShapeName(Pad, eTopPaste)
+        + '","bottom":"' + PadOpeningShapeName(Pad, eBottomPaste) + '"}';
+End;
+
 { Lib_GetPadGeometry - full-precision pad dump for the datasheet land-pattern }
 { audit. Every dimension is emitted in MILLIMETRES as a float (datasheets     }
 { dimension land patterns metrically; the integer-mil dump used by the policy }
 { auditor rounds a 0.65 mm pitch by 10 um, which a tolerance-based comparison }
 { against the datasheet cannot afford). Coordinates are relative to the       }
 { footprint's own origin. Per pad: centre, size, shape (with roundrect        }
-{ corner percentage), rotation, hole (size / width / type / plated), layer,   }
+{ corner percentage), rotation, hole (size / width / type / plated), smd,     }
+{ layer,                                                                       }
 { and the paste / solder mask expansions with whether each is a manual        }
 { override (Cache.*Valid = eCacheManual) or rule-driven.                      }
 { Params: footprint_name (required), library_path (optional, focused).       }
@@ -13513,6 +14550,11 @@ Begin
             Except
                 PadsJson := PadsJson + ',"plated":true';
             End;
+            { Altium stores Plated = False on many surface-mount pads, so     }
+            { plated alone cannot tell a mounting hole from an SMD pad; the  }
+            { pad says which it is (issue #484).                              }
+            Try PadsJson := PadsJson + ',"smd":' + BoolToJsonStr(Pad.IsSurfaceMount);
+            Except PadsJson := PadsJson + ',"smd":null'; End;
             PadsJson := PadsJson + ',"layer":"' + LayerStr + '"';
             { Whether the pad is selected in the editor, so a caller can act on }
             { the pads the user picked; and the stack mode (0 simple, 1 top-    }
@@ -13593,7 +14635,8 @@ Begin
                 ',"mask_bottom_expansion_mm":' + ExpBottomJson +
                 ',"mask_separate":' + ExpSeparateJson +
                 ',"mask_expansion_source":"' + ExpSrc + '"' +
-                ',"mask_expansion_state":"' + CacheStateName(Pad, True) + '"}';
+                ',"mask_expansion_state":"' + CacheStateName(Pad, True) + '"'
+                + PadOpeningShapesJson(Pad) + '}';
 
             Inc(Count);
             Pad := GrpIter.NextPCBObject;
@@ -13652,6 +14695,13 @@ Begin
             Result := 'Separate mask expansions and hole-edge masks need AD25+ or AD21.4.1.30; nothing was changed';
             Exit;
         End;
+    If (PadArg(Src, IsOp, 'mask_shape') <> '') Or (PadArg(Src, IsOp, 'paste_shape') <> '') Then
+        If AltiumVersionCode(0) < 2200 Then
+        Begin
+            Code := 'UNSUPPORTED_VERSION';
+            Result := 'Pad opening shapes are unavailable on this version. Nothing was changed.';
+            Exit;
+        End;
     HoleTypeStr := LowerCase(PadArg(Src, IsOp, 'hole_type'));
     If (HoleTypeStr <> '') And (HoleTypeStr <> 'round')
         And (HoleTypeStr <> 'square') And (HoleTypeStr <> 'slot') Then
@@ -13686,14 +14736,21 @@ Begin
                 + 'side; nothing was changed');
             Exit;
         End;
-        If (Shape <> '') And (Shape <> 'roundrect') Then
+        If (Shape <> '') And (Shape <> 'roundrect')
+            And (CanonicalPadShape(PadArg(Src, IsOp, 'bottom_shape')) <> 'roundrect') Then
         Begin
             Code := 'BAD_PARAM';
             Result := ('corner_radius_pct needs shape roundrect; nothing was changed');
             Exit;
         End;
     End;
-    If (Shape = 'roundrect') And (CornerPct < 0) Then CornerPct := 25;
+    Shape := CanonicalPadShape(PadArg(Src, IsOp, 'bottom_shape'));
+    If Copy(Shape, 1, 1) = '?' Then
+    Begin
+        Code := 'INVALID_SHAPE';
+        Result := 'bottom_' + PadShapeRefusal(Copy(Shape, 2, Length(Shape)));
+        Exit;
+    End;
     StackStr := LowerCase(PadArg(Src, IsOp, 'stack_mode'));
     If (StackStr <> '') And (StackStr <> 'simple') And (StackStr <> 'top-middle-bottom') Then
     Begin
@@ -13702,10 +14759,10 @@ Begin
         Exit;
     End;
     If (StackStr = 'simple') And ((PadArg(Src, IsOp, 'bottom_x_size') <> '')
-        Or (PadArg(Src, IsOp, 'bottom_y_size') <> '')) Then
+        Or (PadArg(Src, IsOp, 'bottom_y_size') <> '') Or (Shape <> '')) Then
     Begin
         Code := 'BAD_PARAM';
-        Result := ('A simple pad has one size: a bottom size needs top-middle-bottom; '
+        Result := ('A simple pad has one size and shape: a bottom one needs top-middle-bottom; '
             + 'nothing was changed');
         Exit;
     End;
@@ -13742,6 +14799,17 @@ Begin
             + 'value with it would be ignored; nothing was changed');
         Exit;
     End;
+    If ((PadArg(Src, IsOp, 'mask_shape') <> '')
+        And (LowerCase(PadArg(Src, IsOp, 'mask_shape')) <> 'expansion'))
+        Or ((PadArg(Src, IsOp, 'paste_shape') <> '')
+        And (LowerCase(PadArg(Src, IsOp, 'paste_shape')) <> 'expansion')) Then
+    Begin
+        Code := 'BAD_PARAM';
+        Result := ('mask_shape and paste_shape take expansion, which removes a shape '
+            + 'the pad holds of its own on those layers so the opening follows the '
+            + 'copper and the expansion; nothing was changed');
+        Exit;
+    End;
 End;
 
 { One pad edit: the body set_pad_properties runs per matched pad and       }
@@ -13753,7 +14821,7 @@ Function ApplyPadEdit(Pad : IPCB_Pad; Src : String; IsOp : Boolean; XOrg : Integ
     YOrg : Integer; UnitsStr : String; MayMove : Boolean; Var Notes : String) : Boolean;
 Var
     AdvancedMask : Boolean;
-    Str, Shape, CornerStr, StackStr, NewName, XStr, YStr : String;
+    Str, Shape, BotShape, CornerStr, StackStr, NewName, XStr, YStr : String;
     HoleTypeStr, PlatedStr, EdgeStr, MaskManualStr, PasteManualStr : String;
     CornerPct : Integer;
     Cache : TPadCache;
@@ -13766,7 +14834,9 @@ Begin
     CornerPct := -1;
     If (CornerStr <> '') And IsFloatStr(CornerStr) Then
         CornerPct := Round(StrToFloatDef(CornerStr, -1));
-    If (Shape = 'roundrect') And (CornerPct < 0) Then CornerPct := 25;
+    BotShape := CanonicalPadShape(PadArg(Src, IsOp, 'bottom_shape'));
+    If ((Shape = 'roundrect') Or (BotShape = 'roundrect')) And (CornerPct < 0) Then
+        CornerPct := 25;
     StackStr := LowerCase(PadArg(Src, IsOp, 'stack_mode'));
     NewName := Trim(PadArg(Src, IsOp, 'new_name'));
     XStr := PadArg(Src, IsOp, 'x');
@@ -13790,7 +14860,7 @@ Begin
     End
     Else If (StackStr = 'top-middle-bottom')
         Or (PadArg(Src, IsOp, 'bottom_x_size') <> '')
-        Or (PadArg(Src, IsOp, 'bottom_y_size') <> '') Then
+        Or (PadArg(Src, IsOp, 'bottom_y_size') <> '') Or (BotShape <> '') Then
     Begin
         Try
             If Pad.Mode = ePadMode_Simple Then Pad.Mode := ePadMode_LocalStack;
@@ -13822,7 +14892,7 @@ Begin
         Try Pad.BotYSize := CoordFromUnits(StrToFloatDef(Str, 0), UnitsStr);
         Except Ok := False; End;
     End;
-    If (Shape = 'roundrect') Or ((Shape = '') And (CornerPct >= 0)) Then
+    If (Shape = 'roundrect') Or ((Shape = '') And (BotShape = '') And (CornerPct >= 0)) Then
     Begin
         { The per-layer route the pad creators use: TopShape
           alone left a through-hole pad round, corner 0. }
@@ -13834,9 +14904,13 @@ Begin
     Else If Shape <> '' Then
     Begin
         Try
-            If Shape = 'rectangular' Then Pad.TopShape := eRectangular
-            Else If Shape = 'octagonal' Then Pad.TopShape := eOctagonal
-            Else Pad.TopShape := eRounded;
+            If Not SetPadPlainShape(Pad, Shape) Then Ok := False;
+        Except Ok := False; End;
+    End;
+    If BotShape <> '' Then
+    Begin
+        Try
+            If Not SetPadBottomShape(Pad, BotShape, CornerPct) Then Ok := False;
         Except Ok := False; End;
     End;
     Str := PadArg(Src, IsOp, 'rotation');
@@ -13949,6 +15023,27 @@ Begin
         Except Ok := False; End;
     End;
 
+    { A shape of the pad's own on a mask or paste layer is drawn in place  }
+    { of the copper grown by the expansion, so it goes before any value.   }
+    If LowerCase(PadArg(Src, IsOp, 'mask_shape')) = 'expansion' Then
+    Begin
+        Try
+            Pad.SetState_StackShapeOnLayer(eTopSolder, eNoShape);
+            Pad.SetState_StackShapeOnLayer(eBottomSolder, eNoShape);
+            If (Pad.StackShapeOnLayer[eTopSolder] <> eNoShape)
+                Or (Pad.StackShapeOnLayer[eBottomSolder] <> eNoShape) Then Ok := False;
+        Except Ok := False; End;
+    End;
+    If LowerCase(PadArg(Src, IsOp, 'paste_shape')) = 'expansion' Then
+    Begin
+        Try
+            Pad.SetState_StackShapeOnLayer(eTopPaste, eNoShape);
+            Pad.SetState_StackShapeOnLayer(eBottomPaste, eNoShape);
+            If (Pad.StackShapeOnLayer[eTopPaste] <> eNoShape)
+                Or (Pad.StackShapeOnLayer[eBottomPaste] <> eNoShape) Then Ok := False;
+        Except Ok := False; End;
+    End;
+
     If (PadArg(Src, IsOp, 'paste_expansion') <> '')
         Or (PadArg(Src, IsOp, 'mask_expansion') <> '')
         Or (PadArg(Src, IsOp, 'mask_bottom_expansion') <> '')
@@ -14026,7 +15121,7 @@ End;
 Function PadEditJson(Pad : IPCB_Pad; XOrg : Integer; YOrg : Integer;
     Ok : Boolean) : String;
 Var
-    Str, ModeName, EdgeStr : String;
+    Str, ModeName, EdgeStr, Layers : String;
     CornerPct : Integer;
 Begin
     ModeName := 'unknown';
@@ -14036,12 +15131,12 @@ Begin
         Else If Pad.Mode = ePadMode_ExternalStack Then ModeName := 'full-stack';
     Except End;
     Str := 'unknown';
+    Try Str := PadShapeWord(Pad.TopShape); Except End;
+    Layers := '';
     Try
-        If Pad.TopShape = eRounded Then Str := 'round'
-        Else If Pad.TopShape = eRectangular Then Str := 'rectangular'
-        Else If Pad.TopShape = eOctagonal Then Str := 'octagonal'
-        Else If Pad.TopShape = eRoundedRectangular Then Str := 'roundrect'
-        Else If ShapeIsCustom(Pad.TopShape) Then Str := 'custom';
+        If Pad.Mode <> ePadMode_Simple Then
+            Layers := ',"middle_shape":"' + PadShapeWord(Pad.MidShape) + '"'
+                + ',"bottom_shape":"' + PadShapeWord(Pad.BotShape) + '"';
     Except End;
     CornerPct := 0;
     If Str = 'roundrect' Then
@@ -14057,7 +15152,7 @@ Begin
         + ',"h_mm":' + FloatToJsonStr(CoordToMM(Pad.TopYSize))
         + ',"bottom_w_mm":' + FloatToJsonStr(CoordToMM(Pad.BotXSize))
         + ',"bottom_h_mm":' + FloatToJsonStr(CoordToMM(Pad.BotYSize))
-        + ',"shape":"' + Str + '"'
+        + ',"shape":"' + Str + '"' + Layers
         + ',"corner_radius_pct":' + IntToStr(CornerPct)
         + ',"stack_mode":"' + ModeName + '"'
         + ',"rotation":' + FloatToJsonStr(Pad.Rotation)
@@ -14069,10 +15164,11 @@ Begin
         + ',"paste_expansion_state":"' + CacheStateName(Pad, False) + '"'
         + ',"mask_expansion_state":"' + CacheStateName(Pad, True) + '"'
         + ',"mask_expansion_mm":' + FloatToJsonStr(MaskTopMM(Pad))
-        + ',"mask_bottom_expansion_mm":' + FloatToJsonStr(MaskBottomMM(Pad))
+        + ',"mask_bottom_expansion_mm":' + MaskBottomMM(Pad)
         + ',"mask_separate":' + MaskSeparate(Pad)
         + ',"mask_from_hole_edge":' + EdgeStr
         + ',"paste_top_enabled":' + PadPasteTopJson(Pad)
+        + PadOpeningShapesJson(Pad)
         + ',"all_writes_ran":' + BoolToJsonStr(Ok) + '}';
 End;
 
@@ -14105,7 +15201,11 @@ End;
 { units, x_size, y_size, bottom_x_size, bottom_y_size, shape,                 }
 { corner_radius_pct, stack_mode, rotation, hole_type, hole_size, hole_width,  }
 { hole_rotation, plated, paste_expansion, paste_manual, mask_expansion,       }
-{ mask_manual, mask_from_hole_edge (all optional).                            }
+{ mask_manual, mask_from_hole_edge, mask_shape, paste_shape (all optional).    }
+{ mask_shape / paste_shape = expansion remove a shape the pad holds of its   }
+{ own on the mask or paste layers (both sides), so the opening follows the   }
+{ copper and the expansion again. MEASURED (AD 26.11): eNoShape written on   }
+{ those layers reads back and holds through a save and reopen.               }
 {..............................................................................}
 Function Lib_SetPadProperties(Params : String; RequestId : String) : String;
 Var
@@ -14502,6 +15602,259 @@ Begin
     End;
 End;
 
+{ One fill or region of a footprint as the mask action reports it, without   }
+{ its closing brace: kind, layer, its box in mils from the footprint origin  }
+{ (the frame get_footprint_primitives uses, in mils here) and its four mask }
+{ fields as they read now.                                                   }
+Function FillMaskRowJson(Prim : IPCB_Primitive; Board : IPCB_Board; XOrg : TCoord;
+    YOrg : TCoord) : String;
+Var
+    Box : TCoordRect;
+    KindName, LayerName : String;
+Begin
+    If Prim.ObjectId = eFillObject Then KindName := 'fill' Else KindName := 'region';
+    LayerName := '';
+    Try LayerName := ResolveLayerName(Board, Prim.Layer); Except End;
+    Result := '{"kind":"' + KindName + '","layer":"' + EscapeJsonString(LayerName) + '"';
+    Try
+        Box := Prim.BoundingRectangle;
+        Result := Result
+            + ',"x1":' + FloatToJsonStr(CoordToMilsF(Box.X1 - XOrg))
+            + ',"y1":' + FloatToJsonStr(CoordToMilsF(Box.Y1 - YOrg))
+            + ',"x2":' + FloatToJsonStr(CoordToMilsF(Box.X2 - XOrg))
+            + ',"y2":' + FloatToJsonStr(CoordToMilsF(Box.Y2 - YOrg));
+    Except End;
+    Result := Result + FillMaskFieldsJson(Prim, False);
+End;
+
+{..............................................................................}
+{ Lib_SetFootprintMask - the solder and paste mask of the fills and regions   }
+{ of one PcbLib footprint: the library side of what the generic layer gives   }
+{ a board (FillMaskWrite, shared). footprint_name, else the footprint on      }
+{ screen, made current and checked by PcbLibTarget. Only fills and regions    }
+{ are walked (one filtered group walk, each object once by its address),      }
+{ narrowed by kind (fill, region or both), layer and selected=true.           }
+{ solder_mode and paste_mode are 0 no mask, 1 the rule, 2 manual;             }
+{ solder_expansion_mils and paste_expansion_mils decimal mils, negative       }
+{ allowed. Every value is checked before the first write, and a value beside }
+{ another mode for its own mask refuses the call, since the value counts     }
+{ only in manual. Each object takes its modes first, then its values; a value }
+{ switches its mask to manual, and every write is read back. The reply lists }
+{ every object as it reads afterwards, and under failed the objects with a   }
+{ write that did not take (not_written names it).                            }
+{ Params: library_path (optional: the focused library), footprint_name,     }
+{ kind, layer, selected, solder_mode, solder_expansion_mils, paste_mode,     }
+{ paste_expansion_mils (one of the last four required).                      }
+{..............................................................................}
+Function Lib_SetFootprintMask(Params : String; RequestId : String) : String;
+Var
+    LibPath, TargetProblem, KindStr, LayerStr, SelStr : String;
+    SolderMode, PasteMode, SolderVal, PasteVal : String;
+    Addr, Row, Bad, RowsJson, FailedJson, FpName : String;
+    BySelection, WantFill, WantRegion, Take : Boolean;
+    ServerDoc : IServerDocument;
+    PcbLib : IPCB_Library;
+    Footprint : IPCB_LibComponent;
+    GrpIter : IPCB_GroupIterator;
+    Prim : IPCB_Primitive;
+    Seen : TStringList;
+    WantLayer : TLayer;
+    XOrg, YOrg, Oid, Matched, Changed, NFailed : Integer;
+Begin
+    LibPath := ExtractJsonValue(Params, 'library_path');
+    KindStr := LowerCase(Trim(ExtractJsonValue(Params, 'kind')));
+    LayerStr := Trim(ExtractJsonValue(Params, 'layer'));
+    SelStr := LowerCase(Trim(ExtractJsonValue(Params, 'selected')));
+    BySelection := (SelStr = 'true') Or (SelStr = '1');
+    SolderMode := Trim(ExtractJsonValue(Params, 'solder_mode'));
+    PasteMode := Trim(ExtractJsonValue(Params, 'paste_mode'));
+    SolderVal := Trim(ExtractJsonValue(Params, 'solder_expansion_mils'));
+    PasteVal := Trim(ExtractJsonValue(Params, 'paste_expansion_mils'));
+
+    If AltiumVersionCode(0) < 2200 Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
+            'Fill and region mask controls are unavailable on this version. Nothing was changed.');
+        Exit;
+    End;
+
+    { Every value before anything is touched. }
+    If (SolderMode = '') And (PasteMode = '') And (SolderVal = '') And (PasteVal = '') Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'MISSING_PARAMS',
+            'give solder_mode, solder_expansion_mils, paste_mode or '
+            + 'paste_expansion_mils; nothing was changed');
+        Exit;
+    End;
+    If KindStr = '' Then KindStr := 'both';
+    If (KindStr <> 'both') And (KindStr <> 'fill') And (KindStr <> 'region') Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PARAM',
+            'kind is fill, region or both; nothing was changed');
+        Exit;
+    End;
+    WantFill := (KindStr = 'both') Or (KindStr = 'fill');
+    WantRegion := (KindStr = 'both') Or (KindStr = 'region');
+    If ((SolderMode <> '') And (Not FillMaskModeOk(SolderMode)))
+        Or ((PasteMode <> '') And (Not FillMaskModeOk(PasteMode))) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PARAM',
+            'a mode is 0 (no mask), 1 (the rule) or 2 (manual); nothing was changed');
+        Exit;
+    End;
+    If ((SolderVal <> '') And (Not FillMaskValueOk(SolderVal)))
+        Or ((PasteVal <> '') And (Not FillMaskValueOk(PasteVal))) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PARAM',
+            'an expansion is a number of mils within 99999 either way; nothing was changed');
+        Exit;
+    End;
+    If ((SolderVal <> '') And FillMaskValueContradicted('SolderMaskExpansion', SolderMode, PasteMode))
+        Or ((PasteVal <> '') And FillMaskValueContradicted('PasteMaskExpansion', SolderMode, PasteMode)) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'BAD_PARAM',
+            'an expansion counts only in manual mode (2), and the same call asks '
+            + 'for another mode for that mask; nothing was changed');
+        Exit;
+    End;
+
+    If LibPath <> '' Then
+    Begin
+        ServerDoc := Client.GetDocumentByPath(LibPath);
+        If ServerDoc = Nil Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'NOT_OPEN',
+                'Open the PCB library in Altium first: the PCB server loads with it.');
+            Exit;
+        End;
+    End;
+    PcbLib := PCBServer.GetCurrentPCBLibrary;
+    If PcbLib = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_PCBLIB', 'No PCB library is active');
+        Exit;
+    End;
+    If PcbLibPathProblem(PcbLib, LibPath) <> '' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'WRONG_LIBRARY', PcbLibPathProblem(PcbLib, LibPath));
+        Exit;
+    End;
+    Footprint := PcbLibTarget(PcbLib, ExtractJsonValue(Params, 'footprint_name'), TargetProblem);
+    If Footprint = Nil Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'NO_FOOTPRINT', TargetProblem);
+        Exit;
+    End;
+    WantLayer := eNoLayer;
+    If LayerStr <> '' Then
+    Begin
+        WantLayer := ResolveLayerId(PcbLib.Board, LayerStr);
+        If WantLayer = eNoLayer Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'UNKNOWN_LAYER',
+                'Unknown layer name: ' + LayerStr + '; nothing was changed');
+            Exit;
+        End;
+    End;
+    FpName := '';
+    Try FpName := Footprint.Name; Except End;
+    XOrg := FootprintOriginX(Footprint);
+    YOrg := FootprintOriginY(Footprint);
+
+    Matched := 0;
+    Changed := 0;
+    NFailed := 0;
+    RowsJson := '';
+    FailedJson := '';
+    Seen := TStringList.Create;
+    PcbBeginEdit(0);
+    Try
+        GrpIter := Footprint.GroupIterator_Create;
+        Try
+            GrpIter.AddFilter_ObjectSet(MkSet(eFillObject, eRegionObject));
+            Prim := GrpIter.FirstPCBObject;
+            While Prim <> Nil Do
+            Begin
+                { The same object can be listed twice until the next        }
+                { footprint switch: each is taken once, by its address.      }
+                Addr := '';
+                Try Addr := IntToStr(Prim.I_ObjectAddress); Except End;
+                Oid := Prim.ObjectId;
+                Take := ((Oid = eFillObject) And WantFill) Or ((Oid = eRegionObject) And WantRegion);
+                If Take And (Addr <> '') And (Seen.IndexOf(Addr) >= 0) Then Take := False;
+                If Take And (WantLayer <> eNoLayer) Then Take := (Prim.Layer = WantLayer);
+                If Take And BySelection Then Take := Prim.Selected;
+                If Take Then
+                Begin
+                    If Addr <> '' Then Seen.Add(Addr);
+                    Inc(Matched);
+                    Bad := '';
+                    PCBServer.SendMessageToRobots(Prim.I_ObjectAddress, c_Broadcast,
+                        PCBM_BeginModify, c_NoEventData);
+                    Try
+                        { The modes first, then the values. }
+                        If SolderMode <> '' Then
+                        Begin
+                            If FillMaskWrite(Prim, 'SolderMaskExpansionMode', SolderMode) < 0 Then
+                                Bad := Bad + ',"solder_mode"';
+                        End;
+                        If PasteMode <> '' Then
+                        Begin
+                            If FillMaskWrite(Prim, 'PasteMaskExpansionMode', PasteMode) < 0 Then
+                                Bad := Bad + ',"paste_mode"';
+                        End;
+                        If SolderVal <> '' Then
+                        Begin
+                            If FillMaskWrite(Prim, 'SolderMaskExpansion', SolderVal) < 0 Then
+                                Bad := Bad + ',"solder_expansion"';
+                        End;
+                        If PasteVal <> '' Then
+                        Begin
+                            If FillMaskWrite(Prim, 'PasteMaskExpansion', PasteVal) < 0 Then
+                                Bad := Bad + ',"paste_expansion"';
+                        End;
+                    Except
+                        Bad := Bad + ',"raised"';
+                    End;
+                    PCBServer.SendMessageToRobots(Prim.I_ObjectAddress, c_Broadcast,
+                        PCBM_EndModify, c_NoEventData);
+                    Row := FillMaskRowJson(Prim, PcbLib.Board, XOrg, YOrg);
+                    If RowsJson <> '' Then RowsJson := RowsJson + ',';
+                    RowsJson := RowsJson + Row + '}';
+                    If Bad = '' Then
+                        Inc(Changed)
+                    Else
+                    Begin
+                        Inc(NFailed);
+                        If FailedJson <> '' Then FailedJson := FailedJson + ',';
+                        FailedJson := FailedJson + Row + ',"not_written":['
+                            + Copy(Bad, 2, Length(Bad)) + ']}';
+                    End;
+                End;
+                Prim := GrpIter.NextPCBObject;
+            End;
+        Finally
+            Footprint.GroupIterator_Destroy(GrpIter);
+        End;
+    Finally
+        PcbEndEdit(0);
+        Try Seen.Free; Except End;
+    End;
+    If Matched > 0 Then
+    Begin
+        Try PcbLib.Board.ViewManager_FullUpdate; Except End;
+        MarkDocDirtyByPath(PcbLib.Board.FileName);
+    End;
+
+    Result := BuildSuccessResponse(RequestId,
+        '{"footprint":"' + EscapeJsonString(FpName) + '"'
+        + ',"matched":' + IntToStr(Matched)
+        + ',"changed":' + IntToStr(Changed)
+        + ',"all_writes_ran":' + BoolToJsonStr(NFailed = 0)
+        + ',"objects":[' + RowsJson + ']'
+        + ',"failed":[' + FailedJson + ']}');
+End;
+
 { Whether a footprint read was asked for this kind: kinds is a '|' list such }
 { as 'via|body'; empty asks for every kind. Each kind is its own FILTERED    }
 { pass, so leaving one out skips its walk entirely.                          }
@@ -14515,6 +15868,7 @@ End;
 { with a leading comma (issue #109). The mask is read through the pad cache, }
 { as every via mask in this project is: assigning on the via faults.         }
 { The testpoint flags are the designer's statement and are only read here.   }
+{ The IPC-4761 type comes with its name (Utils.pas ViaStructureFields).     }
 Function LibViaDetailJson(Via : IPCB_Via) : String;
 Var
     Cache : TPadCache;
@@ -14572,6 +15926,7 @@ Begin
             + ',"diameter_mid":' + MidJson
             + ',"diameter_bottom":' + FloatToJsonStr(CoordToMM(Via.SizeOnLayer(eBottomLayer)));
     Except End;
+    Result := Result + ',' + ViaStructureFields(ViaStructureOf(Via));
 End;
 
 { Lib_SelectFootprintPrimitives (#120) - select primitives of ONE footprint }
@@ -14918,11 +16273,16 @@ Var
     OriginX, OriginY : Double;
     IsCurrent : Boolean;
     OriginJson : String;
+    WithMask : Boolean;
 Begin
     BodyModelsJson := '';
     SelStr := 'null';
     LibPath := ExtractJsonValue(Params, 'library_path');
     Kinds := ExtractJsonValue(Params, 'kinds');
+    { mask=true adds each fill's and region's solder and paste mask        }
+    { (FillMaskFieldsJson). Asked for, not by default: no other read here  }
+    { reaches those members.                                               }
+    WithMask := LowerCase(Trim(ExtractJsonValue(Params, 'mask'))) = 'true';
     FpWanted := ExtractJsonValue(Params, 'footprint_name');
     If FpWanted = '' Then
     Begin
@@ -15168,6 +16528,7 @@ Begin
                             + ',"arc_edges":' + IntToStr(RegionArcs)
                             + ',"selected":' + BoolToJsonStr(Region.Selected);
                         Rec := Rec + KeepoutFieldsJson(Region, LayerId);
+                        If WithMask Then Rec := Rec + FillMaskFieldsJson(Region, True);
                         RgnShape := RegionShapeJson(Region, 10000000.0 / 25.4, XOrg, YOrg, RgnArc);
                         If RgnShape <> '' Then Rec := Rec + ',"shape_mm":' + RgnShape;
                         Rec := Rec + '}';
@@ -15219,7 +16580,9 @@ Begin
                             + ',"x2":' + FloatToJsonStr(CoordToMM(TRect.X2 - XOrg))
                             + ',"y2":' + FloatToJsonStr(CoordToMM(TRect.Y2 - YOrg))
                             + ',"selected":' + SelStr
-                            + KeepoutFieldsJson(FillObj, LayerId) + '}';
+                            + KeepoutFieldsJson(FillObj, LayerId);
+                        If WithMask Then Rec := Rec + FillMaskFieldsJson(FillObj, True);
+                        Rec := Rec + '}';
                     Except
                         Rec := '';
                     End;
@@ -18061,6 +19424,11 @@ Begin
     Names.Duplicates := dupIgnore;
     Iter := Comp.SchIterator_Create;
     Try
+        { Pins and drawing only: a symbol also holds its parameters and models, }
+        { and one that has no OwnerPartId stops the script past any Try.        }
+        Iter.AddFilter_ObjectSet(MkSet(ePin, eLine, ePolyline, ePolygon, eRectangle,
+            eRoundRectangle, eArc, eEllipticalArc, eEllipse, eBezier, eLabel,
+            eTextFrame, eImage, eSymbol));
         Obj := Iter.FirstSchObject;
         While Obj <> Nil Do
         Begin
@@ -19434,6 +20802,7 @@ Begin
     { A fresh output did not exist before DoFileSave. Its creation proves
       the write, so do not leave the bridge's edit marker blocking close. }
     ForgetDocEdited(OutPath);
+    EdForget(OutPath, 'S');
     Result := BuildSuccessResponse(RequestId, JsonObj(
         JsonStr('library', LibPath) + ','
         + JsonStr('footprint_name', FpWanted) + ','
@@ -19813,8 +21182,7 @@ Procedure AttachToCurrentFootprint(PcbLib : IPCB_Library;
 Begin
     Footprint.AddPCBObject(Prim);
     PcbLib.Board.AddPCBObject(Prim);
-    PCBServer.SendMessageToRobots(Footprint.I_ObjectAddress,
-        c_Broadcast, PCBM_BoardRegisteration, Prim.I_ObjectAddress);
+    { Only the board is told of it: told to the footprint, it stopped Altium on AD 26.1 and 26.10. }
     PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress,
         c_Broadcast, PCBM_BoardRegisteration, Prim.I_ObjectAddress);
 End;
@@ -22471,7 +23839,7 @@ Function DbLibPlaceOne(SchDoc : ISch_Document; LibPath, Declared, KeyValue,
     DesigStr : String; X, Y : Double; Rotation, PartId : Integer; Var Msg : String) : String;
 Var
     Comp : ISch_Component;
-    LibRef, DbTable : String;
+    LibRef, DbTable, BBoxJson : String;
     OrientationVal, PartBack, PartCount : Integer;
 Begin
     Result := '';
@@ -22505,6 +23873,7 @@ Begin
     End;
 
     SchBeginEdit(SchDoc, '');
+    SchGiveNewUniqueId(Comp);
     Try SchDoc.AddSchObject(Comp); Except NoteWriteFailed('add component to sheet'); End;
     Try Comp.MoveToXY(MilsToCoordF(X), MilsToCoordF(Y)); Except NoteWriteFailed('component MoveToXY'); End;
     OrientationVal := 0;
@@ -22543,6 +23912,8 @@ Begin
         Try DesigStr := Comp.Designator.Text; Except End;
     End;
 
+    BBoxJson := SchComponentBBoxFieldsJson(Comp);
+
     Result := '"placed":true'
         + ',"library_path":"' + EscapeJsonString(LibPath) + '"'
         + ',"table":"' + EscapeJsonString(Declared) + '"'
@@ -22556,6 +23927,8 @@ Begin
         + ',"part_count":' + IntToStr(PartCount)
         + ',"part_id_applied":' + BoolToJsonStr(PartBack = PartId)
         + ',"designator":"' + EscapeJsonString(DesigStr) + '"';
+    If BBoxJson <> '' Then
+        Result := Result + ',' + BBoxJson;
     { On the sheet, but not as the part asked for: said, never silent. }
     If PartBack <> PartId Then
         Result := Result + ',"reason":"PART_REFUSED","part_id_asked":' + IntToStr(PartId);
@@ -22820,6 +24193,7 @@ Begin
            Or (Action = 'add_footprint_track')
            Or (Action = 'add_footprint_tracks')
            Or (Action = 'add_footprint_regions')
+           Or (Action = 'add_footprint_custom_pads')
            Or (Action = 'add_footprint_fills')
            Or (Action = 'add_footprint_arc')
            Or (Action = 'add_footprint_text')
@@ -22847,8 +24221,72 @@ Begin
     Try PcbLib.SetState_CurrentComponent(Cur); Except NoteWriteFailed('settle current footprint (a later walk may meet a primitive twice)'); End;
 End;
 
+{ The commands that open library_path and then work on whichever library    }
+{ Altium has current. The rest resolve the library by path or check it       }
+{ themselves.                                                                }
+Function LibActionOpensNamedLibrary(Action : String) : Boolean;
+Begin
+    Result := (Action = 'get_mech_layers')
+           Or (Action = 'add_footprint_text')
+           Or (Action = 'get_footprints')
+           Or (Action = 'bodies_to_generic')
+           Or (Action = 'get_footprint_pads')
+           Or (Action = 'get_library_geometry')
+           Or (Action = 'set_designator')
+           Or (Action = 'set_designators')
+           Or (Action = 'convert_designators_to_stroke')
+           Or (Action = 'probe_designator')
+           Or (Action = 'delete_footprint')
+           Or (Action = 'rename_footprint')
+           Or (Action = 'set_footprint_description')
+           Or (Action = 'probe_footprint')
+           Or (Action = 'get_pad_geometry')
+           Or (Action = 'set_pad_properties')
+           Or (Action = 'set_pad_geometry')
+           Or (Action = 'get_footprint_primitives')
+           Or (Action = 'delete_footprint_primitives')
+           Or (Action = 'set_3d_body')
+           Or (Action = 'export_model_step')
+           Or (Action = 'set_mech_layers')
+           Or (Action = 'batch_set_params')
+           Or (Action = 'batch_rename')
+           Or (Action = 'delete_component')
+           Or (Action = 'rename_component');
+End;
+
+{ The error to answer with when library_path cannot be worked on, or ''.     }
+{ A path that is neither open nor on disk is refused before anything opens   }
+{ it: OpenObject makes a new, empty library of that name (AD 26.12). Then,   }
+{ for the commands above, the named library is brought forward here and must }
+{ be the one Altium has current, or the command would read or write another. }
+Function NamedLibraryProblem(Action : String; Params : String; RequestId : String) : String;
+Var
+    LibPath, Ext, Problem : String;
+Begin
+    Result := '';
+    LibPath := ExtractJsonValue(Params, 'library_path');
+    If LibPath = '' Then Exit;
+    Ext := LowerCase(ExtractFileExt(LibPath));
+    If (Ext <> '.pcblib') And (Ext <> '.schlib') Then Exit;
+    { A library whose file is gone can still be taken off the installed list. }
+    If Action = 'uninstall_library' Then Exit;
+    Problem := MissingLibraryProblem(LibPath);
+    If Problem <> '' Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'LIBRARY_NOT_FOUND', Problem);
+        Exit;
+    End;
+    If Not LibActionOpensNamedLibrary(Action) Then Exit;
+    If Not BringLibraryForward(LibPath) Then
+        Result := BuildErrorResponse(RequestId, 'WRONG_LIBRARY',
+            'Altium did not bring ' + LibPath + ' forward: the active document is "'
+            + CurrentFocusedDocPath(0) + '". Nothing was read or changed. '
+            + 'Focus the library with app_set_active_document and retry.');
+End;
+
 Function HandleLibraryCommand(Action : String; Params : String; RequestId : String) : String;
 Var
+    LibraryProblem : String;
     SweepLibs, SweepAction, OnePath, OneParams, OneReply : String;
     ItemsJson, DataJson, ErrJson, OkStr : String;
     SavedFocus : String;
@@ -22987,6 +24425,14 @@ Begin
     SavedFocus := '';
     If LibActionIsReadOnly(Action) Then SavedFocus := CurrentFocusedDocPath(0);
 
+    LibraryProblem := NamedLibraryProblem(Action, Params, RequestId);
+    If LibraryProblem <> '' Then
+    Begin
+        RestoreFocusedDoc(SavedFocus);
+        Result := LibraryProblem;
+        Exit;
+    End;
+
     Case Action Of
         'create_symbol':        Result := Lib_CreateSymbol(Params, RequestId);
         'add_pin':              Result := Lib_AddPin(Params, RequestId);
@@ -23005,6 +24451,7 @@ Begin
         'add_footprint_track':  Result := Lib_AddFootprintTrack(Params, RequestId);
         'add_footprint_tracks': Result := Lib_AddFootprintTracks(Params, RequestId);
         'add_footprint_regions': Result := Lib_AddFootprintRegions(Params, RequestId);
+        'add_footprint_custom_pads': Result := Lib_AddFootprintCustomPads(Params, RequestId);
         'add_footprint_fills':  Result := Lib_AddFootprintFills(Params, RequestId);
         'add_footprint_vias':   Result := Lib_AddFootprintVias(Params, RequestId);
         'add_footprint_bodies': Result := Lib_AddFootprintBodies(Params, RequestId);
@@ -23051,7 +24498,9 @@ Begin
         'install_library':      Result := Lib_InstallLibrary(Params, RequestId);
         'uninstall_library':    Result := Lib_UninstallLibrary(Params, RequestId);
         'get_vault_name':       Result := Lib_GetVaultName(Params, RequestId);
+        'bodies_to_generic':    Result := Lib_BodiesToGeneric(Params, RequestId);
         'set_pad_properties':   Result := Lib_SetPadProperties(Params, RequestId);
+        'set_footprint_mask':   Result := Lib_SetFootprintMask(Params, RequestId);
         'set_pad_geometry':     Result := Lib_SetPadGeometry(Params, RequestId);
         'get_vault_component':  Result := Lib_GetVaultComponent(Params, RequestId);
         'find_vault_components': Result := Lib_FindVaultComponents(Params, RequestId);

@@ -28,7 +28,9 @@ Both are handled below.
 
 from __future__ import annotations
 
+import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -57,8 +59,18 @@ def kicad_cli():
 
 
 def _run(cli: Path, args: list[str]) -> str:
-    proc = subprocess.run([str(cli), *args], capture_output=True, text=True,
-                          timeout=180)
+    # The checks below read KiCad's English messages, and kicad-cli takes
+    # its language from its settings, not from LANG. A throwaway settings
+    # folder pins English and leaves the user's own settings alone.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as home:
+        for folder in (Path(home), Path(home) / cli.parents[1].name):
+            folder.mkdir(exist_ok=True)
+            (folder / "kicad_common.json").write_text(
+                '{"system": {"language": "English"}}', encoding="utf-8")
+        proc = subprocess.run(
+            [str(cli), *args], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180,
+            env={**os.environ, "KICAD_CONFIG_HOME": home})
     return f"{proc.stdout}\n{proc.stderr}"
 
 
@@ -326,7 +338,24 @@ def test_kicad_loads_every_footprint_we_generate(generated_corpus):
         f"{plotted}")
 
 
-def test_kicad_considers_our_files_already_current(kicad_cli, source_symbol,
+#: The KiCad whose file format the writer declares. A newer one opens the
+#: files and rewrites them into its own format, which says nothing about
+#: whether they match the one they declare.
+_WRITTEN_FOR = "10."
+
+
+@pytest.fixture(scope="module")
+def format_cli(kicad_cli):
+    """The kicad-cli of the version the writer targets, or skip."""
+    installs = kicad_cli.parents[2]
+    for install in sorted(installs.glob(_WRITTEN_FOR + "*")):
+        candidate = install / "bin" / kicad_cli.name
+        if candidate.is_file():
+            return candidate
+    pytest.skip(f"no KiCad {_WRITTEN_FOR}x beside {kicad_cli.parents[1]}")
+
+
+def test_kicad_considers_our_files_already_current(format_cli, source_symbol,
                                                    tmp_path):
     """A file must not contradict its own format declaration.
 
@@ -349,7 +378,7 @@ def test_kicad_considers_our_files_already_current(kicad_cli, source_symbol,
 
     lib = tmp_path / "gen.kicad_sym"
     lib.write_text(symbol_to_kicad_sym(source_symbol), encoding="utf-8")
-    assert "not updated" in _run(kicad_cli, ["sym", "upgrade", str(lib)]), (
+    assert "not updated" in _run(format_cli, ["sym", "upgrade", str(lib)]), (
         "KiCad rewrote our symbol library, so it was not in current form")
 
     src = _footprint_dir() / "Package_DIP.pretty" / "DIP-16_W7.62mm.kicad_mod"
@@ -361,11 +390,11 @@ def test_kicad_considers_our_files_already_current(kicad_cli, source_symbol,
         footprint_to_kicad_mod(read_kicad_footprint(
             src.read_text(encoding="utf-8", errors="replace"))),
         encoding="utf-8")
-    assert "not updated" in _run(kicad_cli, ["fp", "upgrade", str(pretty)]), (
+    assert "not updated" in _run(format_cli, ["fp", "upgrade", str(pretty)]), (
         "KiCad rewrote our footprint, so it was not in current form")
 
 
-def test_the_whole_generated_corpus_is_already_current(generated_corpus):
+def test_the_whole_generated_corpus_is_already_current(generated_corpus, format_cli):
     """Every generated part, judged by KiCad's own upgrader.
 
     Stronger than the load checks above. ``upgrade`` rewrites anything
@@ -381,20 +410,13 @@ def test_the_whole_generated_corpus_is_already_current(generated_corpus):
     NOTE that upgrade MUTATES on failure. Both paths are throwaway
     fixtures, so a rewrite costs nothing but the failed assertion.
     """
-    from eda_agent.libimport.providers.kicad_local import _symbol_dir
-
-    root = _symbol_dir()
-    cli = root.parents[2] / "bin" / "kicad-cli.exe"
-    if not cli.is_file():
-        pytest.skip("kicad-cli not found")
-
-    sym_out = _run(cli, ["sym", "upgrade",
-                         str(generated_corpus["symbol_lib"])])
+    sym_out = _run(format_cli, ["sym", "upgrade",
+                                str(generated_corpus["symbol_lib"])])
     assert "not updated" in sym_out, (
         f"KiCad rewrote {generated_corpus['symbols']} generated symbols, so "
         f"they were not in current form:\n{sym_out}")
 
-    fp_out = _run(cli, ["fp", "upgrade", str(generated_corpus["pretty"])])
+    fp_out = _run(format_cli, ["fp", "upgrade", str(generated_corpus["pretty"])])
     assert "not updated" in fp_out, (
         f"KiCad rewrote {generated_corpus['footprints']} generated "
         f"footprints, so they were not in current form:\n{fp_out}")

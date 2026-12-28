@@ -327,9 +327,11 @@ Begin
     Result := (Y >= Lo - Tol) And (Y <= Hi + Tol);
 End;
 
+{ Some Altium members hand back True as the number 1, which an If takes for }
+{ False; unlike False it still is.                                          }
 Function BoolToJsonStr(Value : Boolean) : String;
 Begin
-    If Value Then Result := 'true'
+    If Value <> False Then Result := 'true'
     Else Result := 'false';
 End;
 
@@ -973,6 +975,148 @@ Begin
             Exit;                          { anything else is not a number }
     End;
     Result := Digits > 0;
+End;
+
+{ 0, 90, 180 or 270, a whole number of degrees: the turns an embedded     }
+{ board array takes (#503). The text is checked as a number first.        }
+Function IsQuarterTurn(S : String) : Boolean;
+Var
+    F : Double;
+Begin
+    Result := False;
+    If Not IsFloatStr(S) Then Exit;
+    F := StrToFloatDef(Trim(S), -1);
+    Result := (F = 0) Or (F = 90) Or (F = 180) Or (F = 270);
+End;
+
+{..............................................................................}
+{ IPC-4761 via structure types (#511): the "Via Features" type of a via in  }
+{ Altium's Properties panel. The number is the position in Altium's own     }
+{ list: 0 None, 1 Type1a, 2 Type1b, 3 Type2a, 4 Type2b, 5 Type3a, 6 Type3b,  }
+{ 7 Type4a, 8 Type4b, 9 Type5, 10 Type6a, 11 Type6b, 12 Type7 (checked on   }
+{ AD 26.12 against vias set by hand in the panel). A via never given a     }
+{ type, and one set to None, has no structure object at all: both are 0.   }
+{ Altium builds a typed via's feature list (tenting, covering, plugging,   }
+{ filling, capping) from the number itself.                                }
+{..............................................................................}
+
+{ The short name of a type number ('none', 'type1a' .. 'type7'), '' outside }
+{ 0 .. 12.                                                                  }
+Function ViaStructureName(N : Integer) : String;
+Begin
+    Result := '';
+    If N = 0 Then Result := 'none'
+    Else If N = 1 Then Result := 'type1a'
+    Else If N = 2 Then Result := 'type1b'
+    Else If N = 3 Then Result := 'type2a'
+    Else If N = 4 Then Result := 'type2b'
+    Else If N = 5 Then Result := 'type3a'
+    Else If N = 6 Then Result := 'type3b'
+    Else If N = 7 Then Result := 'type4a'
+    Else If N = 8 Then Result := 'type4b'
+    Else If N = 9 Then Result := 'type5'
+    Else If N = 10 Then Result := 'type6a'
+    Else If N = 11 Then Result := 'type6b'
+    Else If N = 12 Then Result := 'type7';
+End;
+
+{ What a type number does, in the words of Altium's list. }
+Function ViaStructureLabel(N : Integer) : String;
+Begin
+    Result := '';
+    If N = 0 Then Result := 'None'
+    Else If (N = 1) Or (N = 2) Then Result := 'Tenting'
+    Else If (N = 3) Or (N = 4) Then Result := 'Tenting & Covering'
+    Else If (N = 5) Or (N = 6) Then Result := 'Plugging'
+    Else If (N = 7) Or (N = 8) Then Result := 'Plugging & Covering'
+    Else If N = 9 Then Result := 'Filling'
+    Else If (N = 10) Or (N = 11) Then Result := 'Filling & Covering'
+    Else If N = 12 Then Result := 'Filling & Capping';
+End;
+
+{ A type as a caller writes it: the number (0 .. 12) or a name, case,      }
+{ spaces, '-' and '_' ignored, the 'type' prefix optional ('Type3a',        }
+{ 'type 3a', '3a', 'none'). A bare number is always the NUMBER, so '5' is   }
+{ Type3a and 'type5' is 9. -1 for anything else.                           }
+Function ViaStructureCode(S : String) : Integer;
+Var
+    T, Ch : String;
+    I, N : Integer;
+    AllDigits : Boolean;
+Begin
+    Result := -1;
+    T := LowerCase(Trim(S));
+    T := StringReplace(T, ' ', '', -1);
+    T := StringReplace(T, '-', '', -1);
+    T := StringReplace(T, '_', '', -1);
+    If T = '' Then Exit;
+    AllDigits := True;
+    For I := 1 To Length(T) Do
+    Begin
+        Ch := Copy(T, I, 1);
+        If (Ch < '0') Or (Ch > '9') Then AllDigits := False;
+    End;
+    If AllDigits Then
+    Begin
+        { At most two digits before StrToInt, which raises past 32 bits. }
+        If Length(T) > 2 Then Exit;
+        N := StrToInt(T);
+        If N <= 12 Then Result := N;
+        Exit;
+    End;
+    If T = 'none' Then
+    Begin
+        Result := 0;
+        Exit;
+    End;
+    If Copy(T, 1, 4) = 'type' Then T := Copy(T, 5, Length(T));
+    For N := 1 To 12 Do
+        If Copy(ViaStructureName(N), 5, 2) = T Then Result := N;
+End;
+
+{ A via's type number, 0 when it has no structure object, -1 when this     }
+{ build cannot read it. Read through the structure object, the members     }
+{ pcb.via_structures has always used.                                     }
+Function ViaStructureOf(Via : IPCB_Via) : Integer;
+Var
+    VS : IPCB_ViaStructure;
+    Code : Integer;
+Begin
+    Result := -1;
+    { Library via reads ask this on any Altium. Where a version lacks the  }
+    { member, asking stops the script, so an older one answers unreadable. }
+    Code := AltiumVersionCode(0);
+    If (Code > 0) And (Code < 2500) Then Exit;
+    VS := Nil;
+    Try VS := Via.ViaStructure; Except Exit; End;
+    If VS = Nil Then
+        Result := 0
+    Else
+        Try Result := VS.StructureType; Except Result := -1; End;
+End;
+
+{ Writes a type number (0 .. 12) to a via and reads it back; True when it   }
+{ holds. The caller brackets it in BeginModify / EndModify.               }
+Function ViaStructureSet(Via : IPCB_Via; N : Integer) : Boolean;
+Begin
+    Result := False;
+    { The write has run on AD 26 only. An undeclared member stops the      }
+    { script past any Try, so an older Altium is not asked.                }
+    If AltiumVersionCode(0) < 2600 Then Exit;
+    Try Via.ViaStructureType := N; Except Exit; End;
+    Result := ViaStructureOf(Via) = N;
+End;
+
+{ The JSON fields of a type number: structure_type, structure (the short   }
+{ name) and structure_label (Altium's words); null for an unreadable type.  }
+Function ViaStructureFields(N : Integer) : String;
+Begin
+    If (N < 0) Or (N > 12) Then
+        Result := '"structure_type":null,"structure":null,"structure_label":null'
+    Else
+        Result := '"structure_type":' + IntToStr(N)
+            + ',"structure":"' + ViaStructureName(N) + '"'
+            + ',"structure_label":"' + ViaStructureLabel(N) + '"';
 End;
 
 Function IsIntStr(S : String) : Boolean;
@@ -1697,7 +1841,15 @@ Begin
     { A plane's net lives on its split-plane regions as well as on the   }
     { layer; nothing could read them to see which net a plane carries.   }
     Else If N = 'splitplaneobject' Then Result := eSplitPlaneObject
-    Else If N = 'splitplane'     Then Result := eSplitPlaneObject;
+    Else If N = 'splitplane'     Then Result := eSplitPlaneObject
+    { An embedded board array (pcb_place_embedded_board): read, change and }
+    { remove it like any other board object (#503). The name starts with  }
+    { an e of its own, which NormalizeTypeName drops like the Altium e: the }
+    { bare spellings arrive as mbeddedboard (the ellipse trap, #76).       }
+    Else If N = 'embeddedboardobject' Then Result := eEmbeddedBoardObject
+    Else If N = 'embeddedboard'  Then Result := eEmbeddedBoardObject
+    Else If N = 'mbeddedboardobject' Then Result := eEmbeddedBoardObject
+    Else If N = 'mbeddedboard'   Then Result := eEmbeddedBoardObject;
 End;
 
 { What the refusal should have said. Listed from the resolver above so the
@@ -1708,7 +1860,8 @@ Begin
     Result := 'eTrackObject, ePadObject, eViaObject, eComponentObject, '
             + 'eArcObject, eFillObject, eTextObject, ePolyObject, '
             + 'eRegionObject, eRuleObject, eDimensionObject, '
-            + 'eComponentBodyObject, eConnectionObject, eSplitPlaneObject';
+            + 'eComponentBodyObject, eConnectionObject, eSplitPlaneObject, '
+            + 'eEmbeddedBoardObject';
 End;
 
 { Inverse of ObjectTypeFromStringPCB. Written here, next to it, so the
@@ -1742,6 +1895,7 @@ Begin
     Else If Id = eDimensionObject    Then Result := 'dimension'
     Else If Id = eConnectionObject   Then Result := 'connection'
     Else If Id = eSplitPlaneObject   Then Result := 'split_plane'
+    Else If Id = eEmbeddedBoardObject Then Result := 'embedded_board'
     Else Result := 'objectid_' + IntToStr(Id);
 End;
 
@@ -2251,6 +2405,39 @@ Begin
     Try Board.SelectedObjects_FilterDisabled := Was; Except NoteWriteFailed('restore the selection filter'); End;
 End;
 
+{ Clears the board's selection and returns how many objects are left in it. }
+{ Altium's own command leaves a part selected from a script on some boards,  }
+{ so what it leaves is cleared one by one, from the end of the list.         }
+Function PcbDeselectAll(Board : IPCB_Board) : Integer;
+Var
+    Obj : IPCB_Primitive;
+    FilterWas : Boolean;
+    I : Integer;
+Begin
+    Result := 0;
+    If Board = Nil Then Exit;
+    ResetParameters;
+    AddStringParameter('Scope', 'All');
+    RunProcess('PCB:DeSelect');
+    If Board.SelectecObjectCount = 0 Then Exit;
+    FilterWas := PcbSelectFilterOff(Board);
+    Try
+        For I := Board.SelectecObjectCount - 1 DownTo 0 Do
+        Begin
+            Obj := Nil;
+            If I < Board.SelectecObjectCount Then Obj := Board.SelectecObject[I];
+            If Obj <> Nil Then
+            Begin
+                Try Obj.Selected := False; Except NoteWriteFailed('clear the selection'); End;
+            End;
+        End;
+    Finally
+        PcbSelectFilterRestore(Board, FilterWas);
+    End;
+    Result := Board.SelectecObjectCount;
+    Board.GraphicallyInvalidate;
+End;
+
 { The names this board actually answers to, appended to an UNKNOWN_LAYER       }
 { message so the caller can correct the call without a second round trip.      }
 { Bounded: the stack's own names, then the mechanical layers' names.           }
@@ -2690,15 +2877,23 @@ End;
 { each carry EVERY pin of the symbol, the other parts' pins hidden at this }
 { instance's positions. A pin belongs to the instance when its OwnerPartId }
 { is 0 (common to all parts) or the instance's CurrentPartID.              }
+{ A symbol drawn two ways carries a set of pins for each display mode, and }
+{ shows one; a mode that cannot be read keeps the pin.                     }
 Function PinShownOn(Comp : ISch_Component; Pin : ISch_Pin) : Boolean;
 Var
-    Owner, PartId : Integer;
+    Owner, PartId, ShownMode, PinMode : Integer;
 Begin
     Owner := 0;
     PartId := 0;
     Try Owner := Pin.OwnerPartId; Except End;
     Try PartId := Comp.CurrentPartID; Except End;
     Result := (Owner = 0) Or (Owner = PartId);
+    If Not Result Then Exit;
+    ShownMode := 0;
+    Try ShownMode := Comp.DisplayMode; Except ShownMode := 0; End;
+    PinMode := ShownMode;
+    Try PinMode := Pin.OwnerPartDisplayMode; Except PinMode := ShownMode; End;
+    Result := PinMode = ShownMode;
 End;
 
 { SchDocByPathLoading - the sheet at Path, loading it when it is a file   }
@@ -3500,6 +3695,316 @@ Begin
     End;
     Result := 'OK' + Chr(9) + VfField(TextRec, 1) + Chr(9) + VfField(Rec, 1) + Chr(9)
               + VfField(Rec, 2) + Chr(9) + VfField(Rec, 3) + Chr(9) + VfField(Rec, 4);
+End;
+
+{ A schematic or board component's Component Type by the name obj_modify }
+{ takes, '' if unknown. Here, ahead of the PCB and schematic units.        }
+Function ComponentKindName(Kind : Integer) : String;
+Begin
+    Result := '';
+    If Kind = eComponentKind_Standard Then Result := 'standard'
+    Else If Kind = eComponentKind_Mechanical Then Result := 'mechanical'
+    Else If Kind = eComponentKind_Graphical Then Result := 'graphical'
+    Else If Kind = eComponentKind_NetTie_BOM Then Result := 'net_tie_bom'
+    Else If Kind = eComponentKind_NetTie_NoBOM Then Result := 'net_tie_no_bom'
+    Else If Kind = eComponentKind_Standard_NoBOM Then Result := 'standard_no_bom'
+    Else If Kind = eComponentKind_Jumper Then Result := 'jumper';
+End;
+
+{ The Component Type a name stands for, -1 for a name that is none. }
+Function ComponentKindOf(Name : String) : Integer;
+Var
+    N : String;
+Begin
+    N := LowerCase(Trim(Name));
+    Result := -1;
+    If N = 'standard' Then Result := eComponentKind_Standard
+    Else If N = 'mechanical' Then Result := eComponentKind_Mechanical
+    Else If N = 'graphical' Then Result := eComponentKind_Graphical
+    Else If N = 'net_tie_bom' Then Result := eComponentKind_NetTie_BOM
+    Else If N = 'net_tie_no_bom' Then Result := eComponentKind_NetTie_NoBOM
+    Else If N = 'standard_no_bom' Then Result := eComponentKind_Standard_NoBOM
+    Else If N = 'jumper' Then Result := eComponentKind_Jumper;
+End;
+
+{ Normalize a schematic TCoordRect into ordered mil bounds. Returns False when  }
+{ the box is degenerate (zero width and zero height, e.g. an unmeasured label). }
+Function SchNormalizeRectMils(BR : TCoordRect; Var X1, Y1, X2, Y2 : Double) : Boolean;
+Var
+    Tmp : Double;
+Begin
+    X1 := CoordToMilsF(BR.X1);
+    Y1 := CoordToMilsF(BR.Y1);
+    X2 := CoordToMilsF(BR.X2);
+    Y2 := CoordToMilsF(BR.Y2);
+    If X2 < X1 Then
+    Begin
+        Tmp := X1;
+        X1 := X2;
+        X2 := Tmp;
+    End;
+    If Y2 < Y1 Then
+    Begin
+        Tmp := Y1;
+        Y1 := Y2;
+        Y2 := Tmp;
+    End;
+    Result := (X2 > X1) Or (Y2 > Y1);
+End;
+
+{ Strip delimiters used by VisibleLabels so parameter text cannot break parsing. }
+Function SchSanitizeLabelToken(S : String; StripColon : Boolean) : String;
+Var
+    I : Integer;
+    Ch : String;
+Begin
+    Result := '';
+    For I := 1 To Length(S) Do
+    Begin
+        Ch := Copy(S, I, 1);
+        If (Ch = '|') Or (Ch = '@') Or (Ch = Chr(13)) Or (Ch = Chr(10))
+            Or (StripColon And (Ch = ':')) Then
+            Result := Result + ' '
+        Else
+            Result := Result + Ch;
+    End;
+    Result := Trim(Result);
+End;
+
+{ Record one visible schematic label box into the union bbox, JSON array, and  }
+{ compact VisibleLabels pipe-separated string.                                 }
+Procedure SchAppendVisibleLabelBox(KindName, LabelText : String; BR : TCoordRect;
+    Var HasVis : Boolean; Var VX1, VY1, VX2, VY2 : Double;
+    Var LabelsJson, LabelsStr : String);
+Var
+    LX1, LY1, LX2, LY2 : Double;
+    Entry, CleanName, CleanText : String;
+Begin
+    If Trim(LabelText) = '' Then Exit;
+    If Not SchNormalizeRectMils(BR, LX1, LY1, LX2, LY2) Then Exit;
+    If Not HasVis Then
+    Begin
+        VX1 := LX1;
+        VY1 := LY1;
+        VX2 := LX2;
+        VY2 := LY2;
+        HasVis := True;
+    End
+    Else
+    Begin
+        If LX1 < VX1 Then VX1 := LX1;
+        If LY1 < VY1 Then VY1 := LY1;
+        If LX2 > VX2 Then VX2 := LX2;
+        If LY2 > VY2 Then VY2 := LY2;
+    End;
+    Entry := '{"name":"' + EscapeJsonString(KindName)
+        + '","text":"' + EscapeJsonString(LabelText)
+        + '","x1":' + FloatToJsonStr(LX1)
+        + ',"y1":' + FloatToJsonStr(LY1)
+        + ',"x2":' + FloatToJsonStr(LX2)
+        + ',"y2":' + FloatToJsonStr(LY2) + '}';
+    If LabelsJson <> '' Then LabelsJson := LabelsJson + ',';
+    LabelsJson := LabelsJson + Entry;
+
+    CleanName := SchSanitizeLabelToken(KindName, True);
+    CleanText := SchSanitizeLabelToken(LabelText, False);
+    If CleanName = '' Then CleanName := 'Parameter';
+    If CleanText <> '' Then
+    Begin
+        If LabelsStr <> '' Then LabelsStr := LabelsStr + '|';
+        LabelsStr := LabelsStr + CleanName + ':' + CleanText + '@'
+            + FloatToJsonStr(LX1) + ',' + FloatToJsonStr(LY1) + ','
+            + FloatToJsonStr(LX2) + ',' + FloatToJsonStr(LY2);
+    End;
+End;
+
+{ Walk a schematic component's body bounding box plus its visible Designator,  }
+{ Comment and Parameter bounding boxes. ISch_Component.BoundingRectangle only  }
+{ covers symbol graphics and pins, excluding Designator, Comment and visible   }
+{ child parameters.                                                            }
+Procedure SchCollectComponentVisuals(Comp : ISch_Component;
+    Var HasBody : Boolean; Var BX1, BY1, BX2, BY2 : Double;
+    Var HasVis : Boolean; Var VX1, VY1, VX2, VY2 : Double;
+    Var LabelsJson, LabelsStr : String);
+Var
+    BR : TCoordRect;
+    Desig, Comm, Param : ISch_Parameter;
+    ParamIter : ISch_Iterator;
+    IsHid, SeenComment : Boolean;
+    PName, PText : String;
+Begin
+    HasBody := False;
+    HasVis := False;
+    BX1 := 0; BY1 := 0; BX2 := 0; BY2 := 0;
+    VX1 := 0; VY1 := 0; VX2 := 0; VY2 := 0;
+    LabelsJson := '';
+    LabelsStr := '';
+    If Comp = Nil Then Exit;
+
+    Try
+        BR := Comp.BoundingRectangle;
+        If SchNormalizeRectMils(BR, BX1, BY1, BX2, BY2) Then
+        Begin
+            HasBody := True;
+            VX1 := BX1; VY1 := BY1; VX2 := BX2; VY2 := BY2;
+            HasVis := True;
+        End;
+    Except End;
+
+    { Designator }
+    Desig := Nil;
+    Try Desig := Comp.Designator; Except Desig := Nil; End;
+    If Desig <> Nil Then
+    Begin
+        IsHid := False;
+        PText := '';
+        Try IsHid := Desig.IsHidden; Except IsHid := False; End;
+        Try PText := Desig.Text; Except PText := ''; End;
+        If (Not IsHid) And (Trim(PText) <> '') Then
+        Begin
+            Try
+                BR := Desig.BoundingRectangle;
+                SchAppendVisibleLabelBox('Designator', PText, BR,
+                    HasVis, VX1, VY1, VX2, VY2, LabelsJson, LabelsStr);
+            Except End;
+        End;
+    End;
+
+    { Comment }
+    SeenComment := False;
+    Comm := Nil;
+    Try Comm := Comp.Comment; Except Comm := Nil; End;
+    If Comm <> Nil Then
+    Begin
+        SeenComment := True;
+        IsHid := False;
+        PText := '';
+        Try IsHid := Comm.IsHidden; Except IsHid := False; End;
+        Try PText := Comm.Text; Except PText := ''; End;
+        If (Not IsHid) And (Trim(PText) <> '') Then
+        Begin
+            Try
+                BR := Comm.BoundingRectangle;
+                SchAppendVisibleLabelBox('Comment', PText, BR,
+                    HasVis, VX1, VY1, VX2, VY2, LabelsJson, LabelsStr);
+            Except End;
+        End;
+    End;
+
+    { Other visible child parameters (skip Comment if already inspected above) }
+    ParamIter := Nil;
+    Try ParamIter := Comp.SchIterator_Create; Except ParamIter := Nil; End;
+    If ParamIter <> Nil Then
+    Begin
+        Try
+            ParamIter.AddFilter_ObjectSet(MkSet(eParameter));
+            ParamIter.SetState_IterationDepth(eIterateFirstLevel);
+            Param := ParamIter.FirstSchObject;
+            While Param <> Nil Do
+            Begin
+                IsHid := False;
+                PName := '';
+                PText := '';
+                Try IsHid := Param.IsHidden; Except IsHid := False; End;
+                Try PName := Param.Name; Except PName := ''; End;
+                Try PText := Param.Text; Except PText := ''; End;
+                If (Not IsHid) And (Trim(PText) <> '')
+                    And (Not (SeenComment And SameText(PName, 'Comment'))) Then
+                Begin
+                    If Trim(PName) = '' Then PName := 'Parameter';
+                    Try
+                        BR := Param.BoundingRectangle;
+                        SchAppendVisibleLabelBox(PName, PText, BR,
+                            HasVis, VX1, VY1, VX2, VY2, LabelsJson, LabelsStr);
+                    Except End;
+                End;
+                Param := ParamIter.NextSchObject;
+            End;
+        Finally
+            Comp.SchIterator_Destroy(ParamIter);
+        End;
+    End;
+End;
+
+{ Return JSON fields (without outer braces) describing a placed component's    }
+{ full visual bbox (body + visible labels), symbol-only body_bbox, and         }
+{ per-label visible_labels array. Empty string when no bounds could be read.   }
+Function SchComponentBBoxFieldsJson(Comp : ISch_Component) : String;
+Var
+    HasBody, HasVis : Boolean;
+    BX1, BY1, BX2, BY2, VX1, VY1, VX2, VY2 : Double;
+    LabelsJson, LabelsStr : String;
+Begin
+    Result := '';
+    SchCollectComponentVisuals(Comp, HasBody, BX1, BY1, BX2, BY2,
+        HasVis, VX1, VY1, VX2, VY2, LabelsJson, LabelsStr);
+    If (Not HasBody) And (Not HasVis) Then Exit;
+    Result := '"bbox":{"x1":' + FloatToJsonStr(VX1)
+        + ',"y1":' + FloatToJsonStr(VY1)
+        + ',"x2":' + FloatToJsonStr(VX2)
+        + ',"y2":' + FloatToJsonStr(VY2)
+        + ',"width":' + FloatToJsonStr(VX2 - VX1)
+        + ',"height":' + FloatToJsonStr(VY2 - VY1) + '}';
+    If HasBody Then
+        Result := Result + ',"body_bbox":{"x1":' + FloatToJsonStr(BX1)
+            + ',"y1":' + FloatToJsonStr(BY1)
+            + ',"x2":' + FloatToJsonStr(BX2)
+            + ',"y2":' + FloatToJsonStr(BY2) + '}';
+    Result := Result + ',"visible_labels":[' + LabelsJson + ']';
+End;
+
+{ Compact pipe-separated visible label rectangles for obj_query VisibleLabels. }
+Function SchComponentVisibleLabelsStr(Comp : ISch_Component) : String;
+Var
+    HasBody, HasVis : Boolean;
+    BX1, BY1, BX2, BY2, VX1, VY1, VX2, VY2 : Double;
+    LabelsJson, LabelsStr : String;
+Begin
+    SchCollectComponentVisuals(Comp, HasBody, BX1, BY1, BX2, BY2,
+        HasVis, VX1, VY1, VX2, VY2, LabelsJson, LabelsStr);
+    Result := LabelsStr;
+End;
+
+{ The pin map of a compiled part's current footprint model, as Altium       }
+{ writes it: "(1:5),(2:2, 3, 4)". Pin 1 is on pad 5 and pin 2 on pads 2, 3  }
+{ and 4. '' when there is none; each pin is then on the pad of its number.  }
+Function CompiledPinMap(Comp : IComponent) : String;
+Var
+    Impl : IComponentImplementation;
+Begin
+    Result := '';
+    Try
+        Impl := Comp.DM_CurrentImplementation('PCBLIB');
+        If Impl <> Nil Then Result := Impl.DM_PortMap;
+    Except
+        Result := '';
+    End;
+End;
+
+{ The pads a pin is on, as ",U1.2,U1.3,", by the map CompiledPinMap gives.  }
+{ A pin the map does not name is on the pad of its number.                  }
+Function PadKeysOfPin(PinMap : String; Desig : String; PinNum : String) : String;
+Var
+    Map, Pads, Pad : String;
+    P : Integer;
+Begin
+    Result := ',' + Desig + '.' + PinNum + ',';
+    Map := StringReplace(PinMap, ' ', '', -1);
+    P := Pos(UpperCase('(' + StringReplace(PinNum, ' ', '', -1) + ':'), UpperCase(Map));
+    If P = 0 Then Exit;
+    Pads := Copy(Map, P, Length(Map));
+    Pads := Copy(Pads, Pos(':', Pads) + 1, Length(Pads));
+    P := Pos(')', Pads);
+    If P < 2 Then Exit;
+    Pads := Copy(Pads, 1, P - 1) + ',';
+    Result := ',';
+    While Pads <> '' Do
+    Begin
+        P := Pos(',', Pads);
+        Pad := Copy(Pads, 1, P - 1);
+        Pads := Copy(Pads, P + 1, Length(Pads));
+        If Pad <> '' Then Result := Result + Desig + '.' + Pad + ',';
+    End;
 End;
 
 { install-scripts writes the hash of this file into the deployed copy. }

@@ -356,6 +356,31 @@ def reshow_hidden_frames_of(owner_title: str) -> list:
         return []
 
 
+#: Altium's caption in Viewer mode: "Board.PcbDoc - Altium Designer
+#: Develop - Viewer". The product name is asked for, so a document whose
+#: name ends in "- Viewer" is not taken for it.
+_VIEWER_TITLE = re.compile(r"(?:^| - )Altium [^-]* - Viewer$")
+
+
+def in_viewer_mode(owner_title: str) -> bool:
+    """Whether the Altium owning a visible window runs as a viewer.
+
+    The owner window (the bridge's status window) picks the process, as in
+    reshow_hidden_frames_of. False when nothing can be read.
+    """
+    if not _AVAILABLE:
+        return False
+    try:
+        everything = enumerate_windows(visible_only=False)
+        owners = {w.pid for w in everything if w.title == owner_title
+                  and win32gui.IsWindowVisible(w.hwnd)}
+        return any(w.pid in owners and _is_main_frame(w)
+                   and bool(_VIEWER_TITLE.search(w.title or ""))
+                   for w in everything)
+    except Exception:                            # noqa: BLE001
+        return False
+
+
 def _show_without_focus(hwnd: int) -> None:
     ctypes.windll.user32.ShowWindowAsync(hwnd, _SW_SHOWNA)
 
@@ -928,6 +953,29 @@ def wait_until(check, timeout: float, poll: float = 0.02) -> bool:
         if interval < 0.25:
             interval = min(0.25, interval * 2)
     return False
+
+
+def is_file_dialog(hwnd: int) -> bool:
+    """A Windows Open or Save dialog: a #32770 holding a shell view or the
+    file-name combo box."""
+    try:
+        if win32gui.GetClassName(hwnd) != "#32770":
+            return False
+        found: list[bool] = []
+
+        def visit(child, _):
+            if win32gui.GetClassName(child) in ("SHELLDLL_DefView", "DUIViewWndClassName"):
+                found.append(True)
+            return True
+        win32gui.EnumChildWindows(hwnd, visit, None)
+        return bool(found)
+    except Exception:                            # noqa: BLE001
+        return False
+
+
+def send_ok(hwnd: int) -> None:
+    """Send a dialog its OK command (IDOK), as its default button does."""
+    win32gui.PostMessage(hwnd, win32con.WM_COMMAND, win32con.IDOK, 0)
 
 
 def wait_for_close(hwnd: int, timeout: float, poll: float = 0.05) -> bool:

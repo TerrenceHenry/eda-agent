@@ -37,6 +37,8 @@ NO_BULK = frozenset({
     "sim_run", "sim_run_deck", "review_design", "proj_convert_to_kicad",
     "proj_import_from_kicad",
     "length_units",
+    # Each pick waits for the person at Altium to click.
+    "pcb_pick",
 })
 
 #: Tools that take their list as their own argument and run it as one
@@ -44,7 +46,7 @@ NO_BULK = frozenset({
 #: spelling of the same call.
 LIST_NATIVE = frozenset({
     "pcb_place_vias", "pcb_place_tracks", "pcb_place_arcs", "pcb_place_pads",
-    "lib_add_footprint_pads",
+    "pcb_place_custom_pads", "lib_add_footprint_pads",
     "lib_add_footprint_tracks", "lib_add_footprint_vias",
     "proj_get_component_info_many", "proj_get_connectivity_many",
     "lib_batch_set_params",
@@ -58,9 +60,12 @@ SEQUENTIAL_PREFIXES = ("easyeda_", "kicad_")
 #: just created": the symbol writers take no symbol name. Gathered, every
 #: item's create ran before any item's pins, so all the pins landed on the
 #: last symbol (#263). Their items run one after another.
+#: The footprint refresh puts its parts back in their component classes once
+#: the edit that replaced them has closed. Gathered, the whole list shares
+#: one edit, which is still open then.
 SEQUENTIAL_TOOLS = frozenset({
     "lib_create_ic_symbol", "lib_create_symbol_in_parts",
-    "lib_create_passive_symbol",
+    "lib_create_passive_symbol", "pcb_update_footprints_from_library",
 })
 
 #: Arguments that say which document an item acts on. A tool that brings
@@ -74,10 +79,8 @@ DOCUMENT_ARGS = frozenset({
     "sheet_path", "sheet", "sheet_name", "schlib_path", "pcblib_path",
 })
 
-ITEMS_DESCRIPTION = (
-    "Several at once: a list of this tool's arguments, one dict per item. "
-    "Altium runs up to 200 as one edit (one undo step). Other arguments given "
-    "apply to every item.")
+# The server instructions give the batch size and undo behaviour once.
+ITEMS_DESCRIPTION = "One argument dict per item. Other arguments apply to all."
 
 
 def takes_items(name: str, fn: Callable) -> bool:
@@ -110,7 +113,10 @@ def _resolved_signature(fn: Callable) -> inspect.Signature:
 
 def with_items(fn: Callable, name: str) -> Callable:
     """``fn`` with an ``items`` argument, or ``fn`` itself when it should
-    not take one (see ``takes_items``)."""
+    not take one (see ``takes_items``). Either way a path it writes to is
+    checked first (output_paths.py)."""
+    from ..output_paths import with_output_check
+    fn = with_output_check(fn, name)
     if not takes_items(name, fn):
         return fn
     sig = _resolved_signature(fn)

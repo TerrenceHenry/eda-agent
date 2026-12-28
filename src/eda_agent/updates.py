@@ -279,7 +279,7 @@ def _published_commit() -> str:
 def _published_moved(cached: dict) -> bool:
     """For a copy installed from git, the branch's head is not the one the
     last check saw; unreachable counts as not moved."""
-    if not cached.get("installed_commit"):
+    if not cached.get("installed_commit") or "latest_commit" not in cached:
         return False
     try:
         return _published_commit() not in ("", cached.get("latest_commit"))
@@ -294,9 +294,18 @@ def _installed_version() -> str:
         return ""
 
 
-def _version_key(text: str) -> tuple[int, ...]:
-    return tuple(int("".join(c for c in part if c.isdigit()) or 0)
-                 for part in text.strip().split("."))
+def _version_key(text: str) -> tuple:
+    """Order upstream development builds, releases and fork post-releases."""
+    release, _, dev = text.strip().partition(".dev")
+    release, _, post = release.partition(".post")
+    numbers = tuple(int("".join(c for c in part if c.isdigit()) or 0)
+                    for part in release.split("."))
+    numbers += (0,) * (3 - len(numbers))
+    if dev or text.strip().endswith(".dev"):
+        return numbers, 0, int("".join(c for c in dev if c.isdigit()) or 0)
+    if post.isdigit():
+        return numbers, 2, int(post)
+    return numbers, 1, 0
 
 
 def _published_version() -> str:
@@ -335,8 +344,11 @@ def _check_package(force: bool) -> dict[str, Any]:
     # Installed from git: the commit pip recorded against the branch's head,
     # since commits land without a version bump.
     commit = _installed_commit()
-    if commit and not newer:
+    if commit:
+        # notice() checks this identity even when a higher version alone
+        # establishes the update and no remote commit lookup is needed.
         info["installed_commit"] = commit
+    if commit and not newer:
         try:
             info["latest_commit"] = _published_commit()
             newer = info["latest_commit"] not in ("", commit)

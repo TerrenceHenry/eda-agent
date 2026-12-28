@@ -371,7 +371,7 @@ def register_kicad_tools(mcp) -> None:
         as "pcbnew.Control.zoomFitScreen"). Escape hatch equivalent to Altium's
         run-process/run-menu.
 
-        NOTE: this is KiCad's unstable, non-guaranteed action API -- it may have
+        This is KiCad's unstable, non-guaranteed action API -- it may have
         side effects on the open design. Use deliberately."""
         return _write(lambda b: b.run_action(action))
 
@@ -1023,7 +1023,12 @@ def register_kicad_tools(mcp) -> None:
 
         args is the argument list after the executable, e.g.
         ["version", "--format", "json"] or ["pcb", "import", ...]. Only
-        kicad-cli's own subcommands run; it cannot invoke other programs."""
+        kicad-cli's own subcommands run; it cannot invoke other programs,
+        and an output named as a script or program is refused."""
+        from ..output_paths import cli_output_refusal
+        refused = cli_output_refusal(args or [])
+        if refused:
+            return {"ok": False, "code": "OUTPUT_PATH_REFUSED", "reason": refused}
         try:
             cli = get_kicad_bridge().kicad_cli_path()
         except (KiCadNotReachableError, KiCadApiError) as e:

@@ -93,6 +93,56 @@ def test_tolerance_and_mode_are_written_as_asked_and_read_back(fns):
     assert "ExtractJsonValue(Params, 'matched_mode')" in body
 
 
+def test_a_delay_tolerance_is_never_called_mils(fns):
+    """The rule holds a length and a time apart; the unit says which counts."""
+    body = fns["RuleExtrasMatched"]
+    ps = body.index("""'"matched_tolerance_ps":' + FloatToJsonStr(R.DelayTolerance * 1000000000000)""")
+    assert body.index("InDelay := R.UseDelayUnits;") < ps
+    mils = body.index("""Result := '"matched_tolerance_mils":'""")
+    assert body.rindex("If InDelay Then", 0, ps) < ps < body.index("Else", ps) < mils
+
+
+def test_a_tolerance_sets_the_unit_it_is_given_in(fns):
+    body = fns["RuleExtrasMatched"]
+    delay = body.index("R.UseDelayUnits := True;")
+    assert delay < body.index("R.DelayTolerance := StrToFloatDef(DelayS, 0) / 1000000000000;")
+    length = body.index("R.UseDelayUnits := False;")
+    assert body.rindex("If TolS <> '' Then", 0, length) < length < body.index("R.Tolerance :=")
+
+
+def test_a_target_is_looked_up_before_it_is_written(fns):
+    body = fns["RuleExtrasMatched"]
+    known = body.index("Not MatchedTargetKnown(Board, TargetS)")
+    assert known < body.index("R.TargetSourceName := TargetS;")
+    assert "If R.TargetSourceName <> TargetS Then" in body
+    assert '"matched_target":"\' + EscapeJsonString(R.TargetSourceName)' in body
+    look = fns["MatchedTargetKnown"]
+    assert "FindNetByName(Board, Target)" in look and "PP.Name = Target" in look
+
+
+def test_an_xsignal_says_its_delay(fns):
+    body = fns["XSignalJson"]
+    assert "Delay := PP.DelayTotal;" in body
+    assert "JsonFloat('delay_ps', Delay * 1000000000000)" in body
+
+
+def test_delay_and_target_are_sent(tools):
+    _, (_, params) = tools("pcb_set_rule_properties", name="ML",
+                           matched_tolerance_ps=1.5, matched_target=" CLK ")
+    assert params == {"name": "ML", "matched_tolerance_ps": "1.5", "matched_target": "CLK"}
+    _, (_, params) = tools("pcb_set_rule_properties", name="ML", matched_target="")
+    assert params == {"name": "ML", "matched_no_target": "true"}
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"matched_tolerance_ps": 0},
+    {"matched_tolerance_ps": 1, "matched_tolerance_mils": 5},
+])
+def test_a_wrong_delay_is_refused(tools, kwargs):
+    out, sent = tools("pcb_set_rule_properties", name="ML", **kwargs)
+    assert out["ok"] is False and sent is None
+
+
 def test_only_the_deciding_flag_is_written(fns):
     """The other three follow it in Altium; writing them changes nothing."""
     body = fns["RuleExtrasMatched"]
