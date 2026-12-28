@@ -80,8 +80,7 @@ def test_generic_rejects_mixed_set_before_walk():
     text = source("PCBGeneric.pas")
     pre = text[text.index("If SetStr <> '' Then", text.index("Function UnresolvedLayerAssignment")):]
     pre = pre[:pre.index("JsonItems := ProcessPCBBoardObjects")]
-    assert "If Not PadAdvancedMaskSupported(0) Then" in pre
-    assert "If PCBSetNeedsAdvancedMask(SetStr) Then" in pre
+    assert "BadCond := UnsupportedPCBMaskAssignment(SetStr);" in pre
     assert "Pos('SolderMask" not in pre
     assert "'UNSUPPORTED_VERSION'" in pre
     assert "Exit;" in pre
@@ -114,7 +113,7 @@ def test_via_writes_use_ad25_verified_typed_interface():
 
 def test_preflight_parses_the_same_exact_keys_as_the_setter():
     bodies = functions(source("PCBGeneric.pas"))
-    helper = bodies["PCBSetNeedsAdvancedMask"]
+    helper = bodies["UnsupportedPCBMaskAssignment"]
     setter = bodies["ApplySetPropertiesPCB"]
     # Require the production parser, not a substring approximation. Values
     # after the first equals sign never participate in the name comparison.
@@ -125,8 +124,9 @@ def test_preflight_parses_the_same_exact_keys_as_the_setter():
     assert parser(helper) == parser(setter)
     keys = re.findall(r"PropName = '([^']+)'", helper)
     assert keys == ["SolderMaskBottomExpansion", "SolderMaskSeparate", "SolderMaskFromHoleEdge"]
-    assert "Result := False;" in helper
-    assert "Result := True;" in helper
+    assert "If Not PadAdvancedMaskSupported(0) Then" in helper
+    assert "If UnsupportedPasteMaskProperty(PropName) Then" in helper
+    assert helper.count("Result := PropName;") == 2
     assert helper.count("Pos(") == 2
 
 
@@ -147,10 +147,19 @@ def test_pascal_exact_key_preflight_behavior(tmp_path):
              ("SolderMaskSeparate", False),
              ("Text=a=b|SolderMaskExpansion=3", False),
              ("|SolderMaskSeparate=|", True), ("", False)]
-    helper = functions(source("PCBGeneric.pas"))["PCBSetNeedsAdvancedMask"]
-    program = "program maskkeys;\n{$mode delphi}\n" + helper + "\nbegin\n"
+    cases += [("Name=PasteMaskEnabled=false", False), ("PasteMaskExpansionMode=1", False),
+              ("X=3|PasteMaskUsePercent=false", True), ("PasteMaskPercent=0|Y=1", True),
+              ("PasteMaskEnabled=true", True)]
+    bodies = functions(source("PCBGeneric.pas"))
+    program = """program maskkeys;
+{$mode delphi}
+function AltiumVersionCode(Dummy: Integer): Integer; begin Result := 2104; end;
+function PadAdvancedMaskSupported(Dummy: Integer): Boolean; begin Result := False; end;
+"""
+    program += bodies["UnsupportedPasteMaskProperty"] + "\n"
+    program += bodies["UnsupportedPCBMaskAssignment"] + "\nbegin\n"
     for value, _ in cases:
-        program += "WriteLn(Ord(PCBSetNeedsAdvancedMask('" + value + "')));\n"
+        program += f"WriteLn(Ord(UnsupportedPCBMaskAssignment('{value}') <> ''));\n"
     program += "end.\n"
     path = tmp_path / "maskkeys.pas"
     path.write_text(program, encoding="utf-8")
@@ -158,6 +167,38 @@ def test_pascal_exact_key_preflight_behavior(tmp_path):
     exe = tmp_path / ("maskkeys.exe" if __import__("os").name == "nt" else "maskkeys")
     result = subprocess.run([str(exe)], check=True, capture_output=True, text=True)
     assert [int(x) for x in result.stdout.splitlines()] == [int(want) for _, want in cases]
+
+
+def test_paste_controls_are_guarded_independently_of_expansion_modes():
+    bodies = functions(source("PCBGeneric.pas"))
+    gate = bodies["UnsupportedPasteMaskProperty"]
+    assert set(re.findall(r"PropName = '([^']+)'", gate)) == {
+        "PasteMaskUsePercent", "PasteMaskPercent", "PasteMaskEnabled"}
+    assert "AltiumVersionCode(0) < 2200" in gate
+    assert "PadAdvancedMaskSupported" not in gate
+    for name in ("PCBGetExtra", "PCBSetExtra"):
+        body = bodies[name]
+        guard = body.index("If UnsupportedPasteMaskProperty(PropName) Then")
+        members = re.findall(r"(?:Pad|Via)\.PasteMask(?:UsePercent|Percent|Enabled)\b", body)
+        assert len(members) == 6
+        assert all(guard < body.index(member) for member in members)
+        before_access = body[guard:body.index(members[0])]
+        assert "Exit;" in before_access
+        if name == "PCBGetExtra":
+            assert "Result := 'null';" in before_access
+        else:
+            assert body.index("Result := -1;") < guard
+
+
+def test_unavailable_paste_filter_cannot_match_by_negation():
+    bodies = functions(source("PCBGeneric.pas"))
+    check = bodies["InvalidPCBFilterProperty"]
+    assert "FilterOpPos(Condition)" in check
+    assert "UnsupportedPasteMaskProperty(PropName)" in check
+    entry = bodies["ProcessActivePCBDoc"]
+    pre = entry[entry.index("InvalidPCBFilterProperty(FilterStr)"):entry.index("ProcessPCBBoardObjects(")]
+    assert "UnsupportedPasteMaskProperty(BadCond)" in pre
+    assert "'UNSUPPORTED_VERSION'" in pre[:pre.index("'UNKNOWN_PROPERTY'")]
 
 
 def test_layout_bottom_is_unknown_until_capability_has_been_checked():
