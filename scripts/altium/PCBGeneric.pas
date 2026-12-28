@@ -129,6 +129,16 @@ Begin
         Or ((Owner = 9) And ((Oid = eTrackObject) Or (Oid = eArcObject) Or (Oid = eViaObject)));
 End;
 
+{ AD21.4.1.30 supports the expansion modes and separate solder masks, but
+  resolving the newer paste controls stops DelphiScript even inside Try.
+  Keep the existing AD22+ path. An unreadable version returns zero. }
+Function UnsupportedPasteMaskProperty(PropName : String) : Boolean;
+Begin
+    Result := (PropName = 'PasteMaskUsePercent') Or (PropName = 'PasteMaskPercent')
+        Or (PropName = 'PasteMaskEnabled');
+    If Result Then Result := AltiumVersionCode(0) < 2200;
+End;
+
 { The value, '' when Obj is not the type that carries it. }
 Function PCBGetExtra(Obj : IPCB_Primitive; PropName : String) : String;
 Var
@@ -144,6 +154,11 @@ Begin
     Result := '';
     Oid := Obj.ObjectId;
     If Not ExtraPCBPropertyFits(Oid, PropName) Then Exit;
+    If UnsupportedPasteMaskProperty(PropName) Then
+    Begin
+        Result := 'null';
+        Exit;
+    End;
     If ExtraPCBPropertyOwner(PropName) = 9 Then
     Begin
         If PropName = 'IsPreRoute' Then Result := BoolToJsonStr(Obj.IsPreRoute)
@@ -327,6 +342,7 @@ Begin
     Oid := Obj.ObjectId;
     If Not ExtraPCBPropertyFits(Oid, PropName) Then Exit;
     Result := -1;
+    If UnsupportedPasteMaskProperty(PropName) Then Exit;
     If (PropName = 'IsCounterHole') Or (PropName = 'IsBGA') Or
        (PropName = 'PackageSpecificHash') Or (PropName = 'ConvertedString') Or
        (PropName = 'FlippedOnLayer') Or (PropName = 'IsVirtualPin') Or
@@ -2734,12 +2750,12 @@ End;
 
 { Parse exactly the assignment keys consumed by ApplySetPropertiesPCB.
   A property's VALUE may contain an advanced member name; it is not a request. }
-Function PCBSetNeedsAdvancedMask(SetStr : String) : Boolean;
+Function UnsupportedPCBMaskAssignment(SetStr : String) : String;
 Var
     Remaining, Assignment, PropName : String;
     PipePos, EqPos : Integer;
 Begin
-    Result := False;
+    Result := '';
     Remaining := SetStr;
     While Remaining <> '' Do
     Begin
@@ -2750,12 +2766,18 @@ Begin
         EqPos := Pos('=', Assignment);
         If EqPos = 0 Then Continue;
         PropName := Copy(Assignment, 1, EqPos - 1);
-        If (PropName = 'SolderMaskBottomExpansion')
-            Or (PropName = 'SolderMaskSeparate') Or (PropName = 'SolderMaskFromHoleEdge') Then
+        If UnsupportedPasteMaskProperty(PropName) Then
         Begin
-            Result := True;
+            Result := PropName;
             Exit;
         End;
+        If (PropName = 'SolderMaskBottomExpansion')
+            Or (PropName = 'SolderMaskSeparate') Or (PropName = 'SolderMaskFromHoleEdge') Then
+            If Not PadAdvancedMaskSupported(0) Then
+            Begin
+                Result := PropName;
+                Exit;
+            End;
     End;
 End;
 
@@ -3446,7 +3468,7 @@ End;
 { The first property a filter names that the PCB getter does not answer,  }
 { or ''. The getter returns '' for an unknown name, so Foo= matched every   }
 { object and Foo=x matched none, neither of which the caller meant.         }
-Function UnknownPCBFilterProperty(FilterStr : String) : String;
+Function InvalidPCBFilterProperty(FilterStr : String) : String;
 Var
     Remaining, Condition, PropName : String;
     PipePos, EqPos : Integer;
@@ -3470,7 +3492,8 @@ Begin
         If EqPos > 1 Then
         Begin
             PropName := Copy(Condition, 1, EqPos - 1);
-            If Not IsKnownPCBProperty(PropName) Then
+            { An unavailable value compared with != could select every pad. }
+            If (Not IsKnownPCBProperty(PropName)) Or UnsupportedPasteMaskProperty(PropName) Then
             Begin
                 Result := PropName;
                 Exit;
@@ -3493,7 +3516,13 @@ Begin
         Result := BuildErrorResponse(RequestId, 'BAD_FILTER', BadFilterMessage(BadCond));
         Exit;
     End;
-    BadCond := UnknownPCBFilterProperty(FilterStr);
+    BadCond := InvalidPCBFilterProperty(FilterStr);
+    If UnsupportedPasteMaskProperty(BadCond) Then
+    Begin
+        Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
+            BadCond + ' cannot be used as a filter on this Altium version. Nothing was matched or changed.');
+        Exit;
+    End;
     If BadCond <> '' Then
     Begin
         Result := BuildErrorResponse(RequestId, 'UNKNOWN_PROPERTY',
@@ -3543,13 +3572,13 @@ Begin
     End;
     If SetStr <> '' Then
     Begin
-        If Not PadAdvancedMaskSupported(0) Then
-            If PCBSetNeedsAdvancedMask(SetStr) Then
-            Begin
-                Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
-                    'Separate mask expansions and hole-edge masks need Altium Designer 25 or later; nothing was changed');
-                Exit;
-            End;
+        BadCond := UnsupportedPCBMaskAssignment(SetStr);
+        If BadCond <> '' Then
+        Begin
+            Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
+                BadCond + ' is unavailable on this Altium version. Nothing was changed.');
+            Exit;
+        End;
         BadLayer := UnresolvedLayerAssignment(Board, SetStr);
         If BadLayer <> '' Then
         Begin

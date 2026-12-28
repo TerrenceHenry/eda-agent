@@ -670,9 +670,10 @@ def register_generic_tools(mcp):
         filter: str = "",
         limit: int = 0,
     ) -> dict[str, Any]:
-        """Query schematic OR PCB objects and read their properties.
+        """Read schematic or PCB properties.
 
-        Advanced PCB mask fields read as "null" outside AD25+ and AD21.4.1.30.
+        Separate/hole-edge masks read "null" outside AD25+ and AD21.4.1.30.
+        Through AD21, paste percentage and enable fields read "null" and cannot filter.
 
         Args:
             object_type: Altium object type constant.
@@ -729,11 +730,9 @@ def register_generic_tools(mcp):
 
                 A board type returns EVERY primitive of that type
                 ("InComponent=false|InPolygon=false": free copper).
-                Mechanical-layer tracks have no net. On a board only an
-                exact Net=,
-                Component= or BoundsLeft/BoundsBottom (X1/Y1) is indexed;
-                any other condition (X=, Y=) is checked on every object
-                (Layer=: one layer's).
+                Mechanical tracks have no net. Exact Net=, Component= and
+                BoundsLeft/BoundsBottom (X1/Y1) are indexed. Other conditions
+                (X=, Y=) scan every object (Layer= limits to one layer).
             scope: "active_doc" (default); "project" (every sheet of the
                 focused project); "doc:PATH" or the bare path (that sheet,
                 no focus change); "project:PATH"; "lib_component:NAME" (a
@@ -900,8 +899,8 @@ def register_generic_tools(mcp):
         edit and undo step. Earlier items stay applied after a failure.
         Check the netlist after renumbering: duplicate designators merge nets.
         Use proj_annotate to avoid duplicates. Values may contain ';'.
-        Item fields cannot contain '~~'. Advanced PCB mask fields require
-        AD25+ or AD21.4.1.30 and are checked before each edit.
+        Item fields cannot contain '~~'. Separate/hole-edge solder masks
+        require AD25+ or AD21.4.1.30. Mask support is checked before each edit.
 
         Args:
             object_type: Altium object type constant (see `obj_query`)
@@ -929,7 +928,8 @@ def register_generic_tools(mcp):
                 OwnerPart_ID; on pads and vias PasteMaskExpansionMode and
                 SolderMaskExpansionMode (Altium's numbers: from the rule or
                 manual), PasteMaskUsePercent, PasteMaskPercent and
-                PasteMaskEnabled; on any board object DetailString,
+                PasteMaskEnabled (these last three unavailable through AD21);
+                on any board object DetailString,
                 DRCError, UniqueID and IsElectricalPrim (reads); on any
                 schematic object DescriptionString, IdentifierString and
                 ErrorString (reads); on tracks, arcs and vias IsPreRoute
@@ -1757,7 +1757,8 @@ def register_generic_tools(mcp):
         No rollback: ops that ran before a failure stay applied. After a
         designator batch, check the netlist: duplicate designators merge
         nets silently. proj_annotate renumbers without duplicates.
-        Advanced PCB mask edits require AD25+ or AD21.4.1.30.
+        Separate/hole-edge solder masks require AD25+ or AD21.4.1.30.
+        Paste percentage and enable fields are unavailable through AD21.
 
         Args:
             operations: List of operation dicts, each with:

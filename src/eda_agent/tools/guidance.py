@@ -1668,8 +1668,9 @@ _RECIPES: tuple[dict[str, Any], ...] = (
         "use": ["obj_query", "obj_modify"],
         "avoid": [],
         "note": ("obj_modify IsPreRoute on tracks, arcs and vias; on pads "
-                 "PasteMaskUsePercent with PasteMaskPercent, and the mask "
-                 "modes (Altium's numbers: rule or manual)."),
+                 "and vias use mask modes (Altium's numbers: rule or manual). "
+                 "PasteMaskUsePercent, PasteMaskPercent and PasteMaskEnabled "
+                 "are unavailable on AD21 and earlier."),
     },
     {
         "task": "Set up a rigid-flex board: split it into regions, give each a layer stack, add bend lines",
