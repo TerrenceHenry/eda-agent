@@ -44,3 +44,13 @@ applies to administrators too. Force pushes and branch deletion are disabled.
 The guard detects the prohibited UI and the updater's startup behavior; it
 is not a general audit of arbitrary future code. Intentionally changing or
 removing these policies requires an explicit decision by the fork owner.
+
+## Historical native test builds
+
+These versions identify earlier Altium Designer 21.4.1.30 test runs.
+Use [Release verification](RELEASE_VERIFICATION.md) for the current bridge version.
+
+| Tested commit | Package or contribution | Running bridge |
+| --- | --- | --- |
+| `64c230a` | `0.8.2.post1` | `2026.11.22.1` |
+| `ee5a4550` | Upstream PR #38 | `2026.10.03.1` |

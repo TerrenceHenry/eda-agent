@@ -4,8 +4,8 @@ The native results below identify the builds tested. The fork integrates upstrea
 
 ## Native verification of the merged fork (2026-11-25)
 
-The package `0.8.2.post1` and bridge `2026.11.22.1` from fork commit
-`64c230a` passed on Altium Designer 21.4.1.30. The trial used a fresh
+The [historical build](FORK_MAINTENANCE.md#historical-native-test-builds)
+from fork commit `64c230a` passed on Altium Designer 21.4.1.30. The trial used a fresh
 Altium process, verified the running unit stamps and used disposable
 boards and libraries.
 
@@ -4845,7 +4845,8 @@ Repeatable live acceptance on disposable documents:
 [Upstream PR #38](https://github.com/salitronic/eda-agent/pull/38) records
 successful native acceptance of contribution commit
 `ee5a4550a4c80b385db49635c019e719f605d7f8` on Altium Designer
-21.4.1.30, with running script 2026.10.03.1. Tests used a disposable
+21.4.1.30. See the [historical build record](FORK_MAINTENANCE.md#historical-native-test-builds).
+Tests used a disposable
 schematic and explicit scratch-project scope.
 
 - Power-object and net-label TextColor queries returned empty fields with
