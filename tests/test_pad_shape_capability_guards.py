@@ -13,7 +13,7 @@ import pytest
 from tests.pascal_source import functions, strip_comments
 
 ROOT = Path(__file__).resolve().parents[1] / "scripts/altium"
-FILES = ("Library.pas", "PCBGeneric.pas", "PCB.pas", "Generic.pas")
+FILES = ("Library.pas", "PCBGeneric.pas", "PCB.pas", "Generic.pas", "RowsPadVia.pas")
 
 
 def source(name):
@@ -51,12 +51,18 @@ def test_every_shape_resolver_is_guarded():
     utils = source("Utils.pas")
     assert len(re.findall(r"\beCustomShape\b", utils)) == 1
     check_resolver(functions(utils)["ShapeIsCustom"])
+    calls = re.compile(r"\bShapeIsCustom\(")
+    readers = {p.name for p in ROOT.glob("*.pas") if p.name not in ("Utils.pas", "Altium_MCP.pas")
+               and calls.search(source(p.name))}
+    assert readers == set(FILES)
+    for path in ROOT.glob("*.pas"):
+        if path.name not in ("Utils.pas", "Altium_MCP.pas"):
+            assert "eCustomShape" not in source(path.name)
     counts = []
     for filename in FILES:
         text = source(filename)
-        assert "eCustomShape" not in text
         counts.append(text.count("ShapeIsCustom("))
-    assert counts == [4, 1, 2, 1], "update expected coverage when adding a reader"
+    assert counts == [5, 1, 2, 1, 2], "update expected coverage when adding a reader"
 
 
 def test_removing_the_shared_gate_is_detected():
@@ -89,10 +95,10 @@ def test_unknown_shape_is_not_reported_as_round():
             # Restrict this check to the shape branch. The enclosing generic
             # getter also has legitimate round defaults for drill geometry.
             before = text[max(0, use.start() - 1200):use.start()]
-            assert re.search(r"If (?:Pad\.TopShape|S) = eRounded Then", before)
-            assert re.search(r"(?:ShapeStr|Str|Result|Name) := '(?:unknown|Unknown|Other)';", before)
+            assert re.search(r"If (?:Pad\.TopShape|S|Sh|Shape) = eRounded Then", before)
+            assert re.search(r"""(?:ShapeStr|Str|Result|Name|ShapeJ) := '"?(?:unknown|Unknown|Other)"?';""", before)
             after = text[use.end():use.end() + 120]
-            assert not re.search(r"Else (?:ShapeStr|Str|Result|Name) := '[Rr]ound';", after)
+            assert not re.search(r"""Else (?:ShapeStr|Str|Result|Name|ShapeJ) := '"?[Rr]ound"?';""", after)
 
 
 @pytest.mark.parametrize("replacement", ["21.4.1.29", "21.4.1.31", "21.4", "21", ""])

@@ -16,7 +16,8 @@ from ..bridge import get_bridge
 from ..safety import refuse_altium_autorouter, refuse_process, untrusted_text_note
 from ..sch_members import member_refusals
 from .library import _mils
-from ..units import MM_PER_MIL, format_length
+from ..units import MILS_PER_MM, MM_PER_MIL, format_length
+from ..lengths import BOARD_LENGTH_PROPERTIES, board_type
 from .pin_hints import pin_location_hint
 from ..scope import ScopeError, refusal as scope_refusal, to_compact as scope_compact
 from ..scope import to_wire as scope_to_wire
@@ -157,7 +158,7 @@ async def _refuse_manual_sheet_layout(
     worked out and the wiring checked, so the refusal names it. Returns
     the refusal payload, or None to let the placement proceed.
 
-    DOES NOT BLOCK THE TEMPLATE TOOL. ``sch_draw_template`` sends
+    Does not block the template tool. ``sch_draw_template`` sends
     ``generic.place_sch_components_from_library`` directly, not through
     this tool, so the gate cannot cut off the path it is pointing at.
 
@@ -256,18 +257,11 @@ def _literal_wildcard_note(filt: str) -> str:
     return ""
 
 
-#: The board object types (Utils.pas ObjectTypeFromStringPCB), by the
-#: word they share with their short spelling.
-_BOARD_TYPES = frozenset({"track", "pad", "via", "component", "arc", "fill", "text",
-                          "poly", "polygon", "region", "rule", "dimension",
-                          "splitplane", "connection", "componentbody"})
-
-
 def _mm_properties(properties: str, object_type: str) -> tuple[str, dict[str, tuple[str, bool]]]:
     """A board property asked for with _mm (X_mm, Width_mm) is the mil
     property read in millimetres. Returns the names to ask Altium for and,
     for each _mm name, its property and whether that was asked for too."""
-    if re.sub(r"[^a-z]", "", str(object_type).lower()).removeprefix("e")             .removesuffix("object") not in _BOARD_TYPES:
+    if not board_type(object_type):
         return properties, {}
     names = [n.strip() for n in str(properties).split(",") if n.strip()]
     plain = {n.lower() for n in names if not n.lower().endswith("_mm")}
@@ -298,10 +292,49 @@ def _mm_values(result: dict, in_mm: dict[str, tuple[str, bool]]) -> None:
                 obj.pop(stem, None)
 
 
-def _merge_items(items: Any, shared: dict[str, Any]) -> Any:
+#: A board length named with its unit in a set: Y_mm, Width_mils.
+_LENGTH_WITH_UNIT = re.compile(r"^(?P<stem>.+)_(?P<unit>mm|mils|mil)$", re.IGNORECASE)
+_BOARD_LENGTHS = {name.lower(): name for name in BOARD_LENGTH_PROPERTIES}
+
+
+def _set_in_mils(set_str: str, object_type: str) -> tuple[str, str]:
+    """``set_str`` with each board length named with its unit (Y_mm=44.55,
+    Width_mils=10) written by Altium's own name, in mils (Y=1753.937008),
+    as obj_query reads it (#444); and why it cannot be, or ''. A plain
+    name and a schematic set go as given."""
+    if not board_type(object_type):
+        return set_str, ""
+    out, seen = [], set()
+    for part in str(set_str).split("|"):
+        name, eq, value = part.partition("=")
+        m = _LENGTH_WITH_UNIT.match(name.strip()) if eq else None
+        prop = _BOARD_LENGTHS.get((m.group("stem") if m else name.strip()).lower())
+        if m and prop is None:
+            return set_str, (f"{name.strip()}: {m.group('stem')} is not a board length "
+                             f"Altium takes in mils; give it by its own name")
+        if m:
+            try:
+                mils = float(value.strip())
+                if m.group("unit").lower() == "mm":
+                    mils *= MILS_PER_MM
+                part = f"{prop}={format_length(mils)}"
+            except ValueError:
+                return set_str, f"{name.strip()}={value.strip()} is not a number"
+        if prop is not None:
+            if prop in seen:
+                return set_str, f"{prop} is given twice"
+            seen.add(prop)
+        out.append(part)
+    return "|".join(out), ""
+
+
+def _merge_items(items: Any, shared: dict[str, Any],
+                 takes: frozenset[str]) -> Any:
     """The items of a list call with the arguments given beside them;
-    an item's own value wins. A refusal dict when items is not a list of
-    dicts."""
+    an item's own value wins. A refusal dict, with nothing sent, when
+    items is not a list of dicts or an item names an argument outside
+    ``takes``: one that was dropped put every object of a call on the
+    sheet in front while each item named its own (#542)."""
     if not isinstance(items, list) or not items:
         return {"ok": False, "reason": "items must be a non-empty list of "
                                        "argument dicts"}
@@ -309,7 +342,45 @@ def _merge_items(items: Any, shared: dict[str, Any]) -> Any:
         if not isinstance(item, dict):
             return {"ok": False, "reason": f"items[{i}] is not a dict of "
                                            "arguments; nothing was sent"}
+        unknown = sorted(k for k in item if k not in takes)
+        if not unknown:
+            continue
+        if any(k in ("target_document", "target_project") for k in unknown):
+            return {"ok": False, "error": "TARGET_IN_ITEM", "reason":
+                    f"items[{i}] names {', '.join(unknown)}; a target "
+                    "applies to the whole call, so give it beside items "
+                    "and make one call per document. Nothing was sent.",
+                    "takes": sorted(takes)}
+        return {"ok": False, "reason": f"items[{i}] takes no argument "
+                f"{', '.join(unknown)}; nothing was sent",
+                "takes": sorted(takes)}
     return [{**shared, **item} for item in items]
+
+
+def _relinked(before: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
+    """A part's link as sch_relink_components would leave it: ``before``
+    with the fields Gen_RelinkComponents writes for these ``params``."""
+    def name(path: str) -> str:
+        return re.split(r"[\\/]", path)[-1]
+
+    kind, after = params["kind"], dict(before)
+    if params["library"]:
+        after["source_library"] = name(params["library"])
+    if params["lib_ref"]:
+        after["lib_ref"] = params["lib_ref"]
+    if kind:
+        dblib = kind == "dblib"
+        after["database_table"] = params["table"] if dblib else ""
+        after["use_db_table_name"] = dblib
+        after["use_library_name"] = True
+    item = params["design_item_id"] or (params["lib_ref"] if kind else "")
+    if item:
+        after["design_item_id"] = item
+    if params["footprint"]:
+        after["footprint"] = params["footprint"]
+    if params["footprint_library"]:
+        after["footprint_library"] = name(params["footprint_library"])
+    return after
 
 
 def filter_problem(filt: str) -> str:
@@ -329,6 +400,11 @@ def filter_problem(filt: str) -> str:
         m = _FILTER_COND.fullmatch(cond)
         if not m or not _FILTER_NAME.fullmatch(m.group(1)):
             return cond
+        # <> and == are other languages' operators. Read as < and = they
+        # compare with ">passive" and "=passive", which nothing matches:
+        # a query answered 0 objects for a sheet with 32.
+        if (m.group(2), m.group(3)[:1]) in (("<", ">"), ("=", "=")):
+            return cond
     return ""
 
 
@@ -337,6 +413,10 @@ def bad_filter(cond: str, **extra: Any) -> dict[str, Any]:
     hint = ""
     if _FILTER_NAME.fullmatch(cond.strip()):
         hint = f" For a true/false property write {cond.strip()}=true."
+    elif "<>" in cond:
+        hint = f" Not equal is !=: write {cond.strip().replace('<>', '!=', 1)}."
+    elif "==" in cond:
+        hint = f" Equal is one =: write {cond.strip().replace('==', '=', 1)}."
     return {"error": f'Filter condition "{cond}" is not Name=Value. A filter is '
                      "Name=Value conditions joined by |, each matched exactly, "
                      "a number property as a number "
@@ -370,8 +450,23 @@ def _mark_erc_page(result: Any) -> Any:
     return result
 
 
+#: What a sheet left unsaved and open can still get wrong.
+_STALE_UNTIL_REOPENED = (
+    "Until this sheet is saved, closed and opened again, a compile or ERC "
+    "can still judge it by what it held before.")
+
+#: The reply of a tool told not to save and reopen.
+_NOT_REOPENED = {"done": False, "saved": False, "reason": "reopen=False",
+                 "until_reopened": _STALE_UNTIL_REOPENED}
+
+
 async def _reopen_sheet(bridge) -> dict[str, Any]:
     """Save, close and reopen the active sheet, and bring it back to front.
+
+    A sheet that was not written is left open as it is: a save Altium
+    declined reads ``saved`` false, and closing then would lose the work.
+    (With the Saving switch off the save command is refused, which ends
+    here the same way.)
 
     MEASURED on AD 26.11: after a sheet size change the ERC still judged
     the sheet against its old frame ("Off sheet Net Label PROBE at
@@ -386,15 +481,19 @@ async def _reopen_sheet(bridge) -> dict[str, Any]:
         path = str((active or {}).get("file_path") or "") if isinstance(active, dict) else ""
         if not path.lower().endswith(".schdoc"):
             return {"done": False, "reason": "the active document is not a saved sheet"}
-        await bridge.send_command_async("application.save_document", {"file_path": path},
-                                        timeout=60)
+        saved = await bridge.send_command_async(
+            "application.save_document", {"file_path": path}, timeout=60)
+        if isinstance(saved, dict) and saved.get("saved") is False:
+            return {"done": False, "file_path": path, "saved": False,
+                    "reason": str(saved.get("reason") or "the sheet was not written"),
+                    "until_reopened": _STALE_UNTIL_REOPENED}
         await bridge.send_command_async("application.close_document", {"file_path": path},
                                         timeout=60)
         await bridge.send_command_async("application.run_process", {
             "process_name": "WorkspaceManager:OpenObject",
             "parameters": f"ObjectKind=Document|FileName={path}"})
         await bridge.send_command_async("application.set_active_document", {"file_path": path})
-        return {"done": True, "file_path": path,
+        return {"done": True, "file_path": path, "saved": True,
                 "why": "Altium's ERC keeps a sheet's old frame until it is reopened"}
     except AltiumError as exc:
         return {"done": False, "reason": str(exc)}
@@ -437,6 +536,8 @@ _SCH_EDITOR_OPTIONS = {
     "confirm_selection_memory_clear": "ConfirmSelectionMemoryClear",
     "allow_device_sheet_editing": "AllowDeviceSheetEditing",
     "watermark_device_sheets": "WatermarkDeviceSheet",
+    "dot_grid": "VisibleGridStyle",
+    "grid_color": "VisibleGridColor",
     "cutter_grid_multiple": "CutterGridSizeMultiple",
     "cutter_fixed_length": "CutterFixedLength",
     "physical_view_dim_level": "PhysicalViewDimLevel",
@@ -659,6 +760,49 @@ def template_guid(value: Any) -> Optional[str]:
     return text if _TEMPLATE_GUID.fullmatch(text) else None
 
 
+_READONLY_PCB_PROPS = frozenset({
+    "Poured", "PourIndex", "ObjectId", "Descriptor", "DetailString",
+    "DRCError", "UniqueID", "UniqueId", "IsElectricalPrim", "InComponent",
+    "Component", "InPolygon", "IsRedundant", "TopShapeName",
+    "IsTestpoint_Top", "IsTestpoint_Bottom",
+    "IsAssyTestpoint_Top", "IsAssyTestpoint_Bottom",
+    "BoundsLeft", "BoundsBottom", "BoundsRight", "BoundsTop", "Identifier",
+})
+
+_PCB_OBJECT_TYPES = frozenset({
+    "etrackobject", "track", "epadobject", "pad", "eviaobject", "via",
+    "earcobject", "arc", "efillobject", "fill", "epolyobject", "poly",
+    "polygon", "eregionobject", "region", "etextobject", "pcbtext",
+    "ecomponentobject", "component", "ecomponentbodyobject", "componentbody",
+    "edimensionobject", "dimension", "eroomobject", "room",
+})
+
+
+def _readonly_pcb_modify(object_type: str, assignments: str) -> str:
+    """Refuse known read-only PCB properties before any batch item mutates."""
+    if object_type.strip().lower() not in _PCB_OBJECT_TYPES:
+        return ""
+    for a in assignments.split("|"):
+        prop = a.partition("=")[0].strip()
+        if prop in _READONLY_PCB_PROPS:
+            if prop == "Poured":
+                return "Poured is read-only on polygons; use pcb_repour_polygons instead"
+            return f"{prop} is read-only on PCB objects and cannot be modified"
+    return ""
+
+
+def _modify_preflight_failure(operations: list, index: int, reason: str) -> dict:
+    return {"success": False, "ok": False, "error": "UNSUPPORTED_PROPERTY",
+            "reason": reason, "stage": "preflight", "partial": False,
+            "rollback_performed": False, "operations_processed": 0,
+            "operations_failed": 1, "operations_skipped": len(operations) - 1,
+            "total_matched": 0,
+            "results": [{"index": i, "status": "failed" if i == index else "skipped",
+                         "committed": False, "matched": 0,
+                         "note": reason if i == index else "batch_preflight_failed"}
+                        for i in range(len(operations))]}
+
+
 def register_generic_tools(mcp):
     """Register generic primitive tools with the MCP server."""
 
@@ -716,7 +860,8 @@ def register_generic_tools(mcp):
                 "LibraryIdentifier,DesignItemId,ItemGUID,RevisionGUID"
                 and the other Vault/Symbol GUIDs.
 
-                PCB properties are flat: "Net,Layer,Width" for tracks;
+                PCB primitives are flat, not dotted: a track's net is
+                "Net", never "Net.Name". "Net,Layer,Width" for tracks;
                 "Net,Layer,HoleSize,Size" for vias;
                 "Designator,Comment,Pattern,Rotation,X,Y,NameOn,CommentOn"
                 for components; "Text,Height,StrokeWidth,IsDesignator,
@@ -740,7 +885,7 @@ def register_generic_tools(mcp):
                 part 3 of a multi-part one (else only part 1 is seen;
                 OwnerPartId 0 = shared). Anything else: INVALID_SCOPE.
             filter: Pipe-separated property=value conditions (AND), e.g.
-                "Text=VCC" or "Designator.Text=R1"; "" matches all.
+                "Text=VCC"; "" matches all. Lengths are mil in any session.
                 Numbers match as numbers ('.' or ','): Location.Y=9000.0
                 meets 9000; text matches exactly.
                 "Net!=GND" excludes; "Y>4250|Y<=5000" compares numbers;
@@ -894,6 +1039,7 @@ def register_generic_tools(mcp):
     ) -> dict[str, Any]:
         """Set properties on objects matching one filter.
 
+        To move many board objects by id in one pass use rows_write.
         For different values, pass ``items`` with scope, object_type, filter
         and set. Shared arguments apply to each item. Each item is a separate
         edit and undo step. Earlier items stay applied after a failure.
@@ -906,9 +1052,9 @@ def register_generic_tools(mcp):
             object_type: Altium object type constant (see `obj_query`)
             set: Pipe-separated assignments, e.g. "Text=NEW_NAME" or
                 "Location.X=100|Location.Y=200". Board lengths are
-                decimal mils; a non-number is reported failed, never
-                written as 0. Board properties include, besides the
-                usual geometry: HolePositiveTolerance and
+                decimal mils in any session, mm with _mm (Y_mm=44.5);
+                a non-number is reported failed, never written as 0.
+                Board properties include: HolePositiveTolerance and
                 HoleNegativeTolerance on pads and vias ("unset" when
                 none is set; Altium keeps a negative tolerance as its
                 size; IsCounterHole reads); BarCode* and Multiline* on a
@@ -926,9 +1072,9 @@ def register_generic_tools(mcp):
                 JumpersVisible, ChannelOffset and GroupNum; on a board
                 pad JumperID, SwapID_Pad, SwapID_Part, SwappedPadName and
                 OwnerPart_ID; on pads and vias PasteMaskExpansionMode and
-                SolderMaskExpansionMode (Altium's numbers: from the rule or
-                manual), PasteMaskUsePercent, PasteMaskPercent and
-                PasteMaskEnabled (these last three unavailable through AD21);
+                SolderMaskExpansionMode (Altium's numbers: rule or manual;
+                fills and regions too), PasteMaskUsePercent, PasteMaskPercent
+                and PasteMaskEnabled (these last three unavailable through AD21);
                 on any board object DetailString,
                 DRCError, UniqueID and IsElectricalPrim (reads); on any
                 schematic object DescriptionString, IdentifierString and
@@ -941,10 +1087,13 @@ def register_generic_tools(mcp):
                 ConvertedString (reads: the text as shown) and
                 UnderlyingString (reads: the text as typed); on a 3D body OverrideColor (draw its
                 own colour, not the model's), Texture (an image file) and
-                TextureRotation; on a board pad DrillType (how the hole
-                is made: 0 drilled, 1 punched, 2 laser, 3 plasma) and
-                IsVirtualPin (reads); on a placed part FlippedOnLayer
-                (reads: its "flip on layer" option, not its side); on
+                TextureRotation; on a board pad DrillType (0 drilled,
+                1 punched, 2 laser, 3 plasma) and IsVirtualPin (reads);
+                on a through-hole pad or a via RemovedPadLayers, the
+                copper layers without its shape ("MidLayer1,MidLayer3";
+                the whole list, "" puts every shape back);
+                on a placed part FlippedOnLayer (reads: "flip on layer",
+                not its side) and ComponentKind (as on a symbol); on
                 board text BorderSpaceType (Altium's number).
                 Schematic pins take
                 Symbol_Inner, Symbol_Outer, Symbol_InnerEdge,
@@ -1007,7 +1156,8 @@ def register_generic_tools(mcp):
             shared = {k: v for k, v in (("scope", scope),
                                         ("object_type", object_type),
                                         ("filter", filter), ("set", set)) if v}
-            ops = _merge_items(items, shared)
+            ops = _merge_items(items, shared, frozenset(
+                {"scope", "object_type", "filter", "set"}))
             if isinstance(ops, dict):
                 return ops
             for op in ops:
@@ -1017,9 +1167,16 @@ def register_generic_tools(mcp):
         if not object_type or not set:
             return {"ok": False, "reason":
                     "obj_modify needs object_type and set, or items"}
+        unsupported = _readonly_pcb_modify(object_type, set)
+        if unsupported:
+            return _modify_preflight_failure([{}], 0, unsupported)
         bad = filter_problem(filter)
         if bad:
             return bad_filter(bad, matched=0)
+        set, bad = _set_in_mils(set, object_type)
+        if bad:
+            return {"ok": False, "success": False, "error": "BAD_SET",
+                    "reason": f"{bad}; nothing was written", "matched": 0}
         try:
             wire_scope = scope_to_wire(scope)
         except ScopeError as exc:
@@ -1099,7 +1256,8 @@ def register_generic_tools(mcp):
             shared = {k: v for k, v in shared.items() if v}
             if container != "document":
                 shared["container"] = container
-            ops = _merge_items(items, shared)
+            ops = _merge_items(items, shared, frozenset(
+                {"scope", "object_type", "properties", "container"}))
             if isinstance(ops, dict):
                 return ops
             return await obj_batch_create(ops)
@@ -1148,7 +1306,7 @@ def register_generic_tools(mcp):
                 A PCB type takes only "active_doc"; any other is refused
                 (SCOPE_NOT_SUPPORTED) and nothing is deleted.
             filter: Pipe-separated property=value conditions (AND logic).
-                    WARNING: empty filter deletes ALL objects of the type.
+                    An empty filter deletes all objects of the type.
             confirm_delete_all: Must be True to delete all objects when filter is empty.
             items: Several deletes at once (see above). Reply:
                 operations_processed, total, total_deleted and per-item
@@ -1175,7 +1333,8 @@ def register_generic_tools(mcp):
             shared = {k: v for k, v in (("scope", scope),
                                         ("object_type", object_type),
                                         ("filter", filter)) if v}
-            ops = _merge_items(items, shared)
+            ops = _merge_items(items, shared, frozenset(
+                {"scope", "object_type", "filter"}))
             if isinstance(ops, dict):
                 return ops
             return await obj_batch_delete(ops, confirm_delete_all=confirm_delete_all)
@@ -1317,7 +1476,8 @@ def register_generic_tools(mcp):
         """Clear all object selection on the active document.
 
         Returns:
-            Dictionary confirming deselection
+            ``deselected``; on a board also ``still_selected``, how many
+            objects did not clear
         """
         bridge = get_bridge()
         result = await bridge.send_command_async("generic.deselect_all", {})
@@ -1519,7 +1679,7 @@ def register_generic_tools(mcp):
     ) -> dict[str, Any]:
         """Mirror a placed schematic component horizontally.
 
-        USE THIS RATHER THAN WRITING `IsMirrored` with obj_modify, which
+        Use this rather than writing `IsMirrored` with obj_modify, which
         sets the flag and leaves the drawing unchanged. This reflects the
         primitives as Altium's own mirror does.
 
@@ -1561,7 +1721,11 @@ def register_generic_tools(mcp):
         it) or by the ``unique_id`` of any of its parts (obj_query
         ``UniqueId``), and gives ``to``. A part is its sub-parts on one
         sheet with one designator and library reference, so a multi-part
-        part is renamed whole. Every sheet is loaded and every part read
+        part is renamed whole. A designator still holding ``?`` ties
+        nothing together: each such symbol is a part of its own, named by
+        its ``unique_id``, and sub-parts given one ``to`` together (one
+        sheet and symbol, no part number twice) become one part. Every
+        symbol is written by its own UniqueId. Every sheet is loaded and every part read
         first: a name the batch hands out that another part keeps, a part
         named twice, or one not found refuses the whole batch with nothing
         written. The parts then go through unique temporary names before
@@ -1577,7 +1741,8 @@ def register_generic_tools(mcp):
             dry_run: Check and plan only.
 
         Returns:
-            ``ok``, ``changes`` (``sheet``, ``from``, ``to``, ``parts``),
+            ``ok``, ``changes`` (``sheet``, ``from``, ``to``, ``parts``,
+            ``unique_ids``, ``part_ids``),
             ``sheets``, ``components``, ``duplicates_left`` (designators
             parts the batch does not touch still share, as on copied sheets
             not annotated yet); when written, ``verified`` and per step
@@ -1634,11 +1799,20 @@ def register_generic_tools(mcp):
                 doc = str(row.get("_doc") or "")
                 name = str(row.get("Designator") or "").strip()
                 lib = str(row.get("LibReference") or "")
-                part = parts.setdefault((doc.upper(), name.upper(), lib.upper()), {
+                uid = str(row.get("UniqueId") or "").upper()
+                # A designator that still holds "?" is not annotated: it ties
+                # no symbols together, so each such symbol is a part of its
+                # own (two "U?" sub-parts may be of two different chips).
+                shown = name.upper() + ("#" + uid if "?" in name else "")
+                part = parts.setdefault((doc.upper(), shown, lib.upper()), {
                     "doc": doc, "name": name, "lib": lib, "uids": [], "part_ids": []})
-                part["uids"].append(str(row.get("UniqueId") or "").upper())
+                part["uids"].append(uid)
                 part["part_ids"].append(str(row.get("CurrentPartID") or ""))
             return parts
+
+        def key_for(doc: str, name: str, lib: str, uids: list[str]) -> Key:
+            return (doc.upper(), name.upper() + ("#" + uids[0] if "?" in name else ""),
+                    lib.upper())
 
         try:
             parts = await read()
@@ -1659,9 +1833,12 @@ def register_generic_tools(mcp):
                                                              sheet_of(k).upper()))]
                 label = des + (f" on {sheet}" if sheet else "")
             if len(found) != 1:
+                how = ("name each by its unique_id" if "?" in des
+                       else "add its sheet")
                 return {"ok": False, "reason": (f"{label} names {len(found)} parts; "
-                        "add its sheet") if found else f"no part is {label}",
-                        "sheets": sorted(sheet_of(k) for k in found)}
+                        + how) if found else f"no part is {label}",
+                        "sheets": sorted(sheet_of(k) for k in found),
+                        "unique_ids": sorted(u for k in found for u in parts[k]["uids"])}
             key = found[0]
             ids = parts[key]["part_ids"]
             if len(set(ids)) != len(ids):
@@ -1677,19 +1854,32 @@ def register_generic_tools(mcp):
             owners_after.setdefault(name.upper(), []).append(key)
         # A name the batch hands out must end on one part. Duplicates it does
         # not touch (copied sheets not yet annotated) are reported, not refused.
+        def one_package(holders: list[Key]) -> bool:
+            """Sub-parts that end with one name, at least one of them given
+            it by the batch, on one sheet, of one symbol and with no part
+            number twice: one chip (a sub-part joining an annotated one
+            included)."""
+            ids = [i for k in holders for i in parts[k]["part_ids"]]
+            return (any(k in wanted for k in holders)
+                    and len({(k[0], k[2]) for k in holders}) == 1
+                    and len(set(ids)) == len(ids))
+
         for key, to in wanted.items():
             holders = owners_after[to.upper()]
-            if len(holders) > 1:
+            if len(holders) > 1 and not one_package(holders):
                 return {"ok": False, "reason": f"{to} would name {len(holders)} parts",
                         "designator": to,
                         "on": sorted(f"{parts[k]['name']} on {sheet_of(k)}" for k in holders)}
-        duplicates = sorted(n for n, keys in owners_after.items() if len(keys) > 1)
+        duplicates = sorted(n for n, keys in owners_after.items()
+                            if len(keys) > 1 and not one_package(keys))
 
         changed = [k for k, to in wanted.items() if to != parts[k]["name"]]
         plan = {"ok": True, "dry_run": dry_run, "sheets": total,
                 "components": len(parts), "duplicates_left": duplicates,
                 "changes": [{"sheet": sheet_of(k), "from": parts[k]["name"],
-                             "to": wanted[k], "parts": len(parts[k]["uids"])}
+                             "to": wanted[k], "parts": len(parts[k]["uids"]),
+                             "unique_ids": parts[k]["uids"],
+                             "part_ids": parts[k]["part_ids"]}
                             for k in changed]}
         if dry_run or not changed:
             return plan
@@ -1704,11 +1894,16 @@ def register_generic_tools(mcp):
             temporary[key] = name
 
         async def step(old: dict[Key, str], new: dict[Key, str]) -> dict[str, Any]:
-            """Rename each changed part from old to new, then read back."""
+            """Rename each changed part from old to new, then read back.
+
+            Each symbol is written by its own UniqueId on its sheet, so a
+            rename reaches exactly the symbols of the part it was asked
+            for, never another part that shares its name and symbol."""
             ops = "~~".join(
                 f"scope=doc:{parts[k]['doc']};object_type=eSchComponent;"
-                f"filter=Designator={old[k]}|LibReference={parts[k]['lib']};set=Designator={new[k]}"
-                for k in changed)
+                f"filter=UniqueId={uid}|Designator={old[k]}|LibReference={parts[k]['lib']};"
+                f"set=Designator={new[k]}"
+                for k in changed for uid in dict.fromkeys(parts[k]["uids"]))
             reply: Any = None
             try:
                 reply = await bridge.send_command_async(
@@ -1716,18 +1911,21 @@ def register_generic_tools(mcp):
             except Exception as exc:  # the write may have landed; the read says
                 reply = {"error": str(exc)}
             after = await read()
-            now: dict[str, list[str]] = {}
-            good = True
+            expected: dict[Key, list[str]] = {}
             for key, p in parts.items():
                 want = new[key] if key in new else p["name"]
-                got = after.get((key[0], want.upper(), key[2]))
-                if got is None or sorted(got["uids"]) != sorted(p["uids"]):
-                    good = False
+                expected.setdefault(key_for(p["doc"], want, p["lib"], p["uids"]),
+                                    []).extend(p["uids"])
+            good = len(after) == len(expected) and all(
+                k in after and sorted(after[k]["uids"]) == sorted(uids)
+                for k, uids in expected.items())
+            now: dict[str, list[str]] = {}
+            for key, p in parts.items():
                 if key in new:
-                    now[f"{p['name']} on {sheet_of(key)}"] = sorted(
+                    label = p["name"] + (f" ({p['uids'][0]})" if "?" in p["name"] else "")
+                    now[f"{label} on {sheet_of(key)}"] = sorted(
                         q["name"] for q in after.values() if set(q["uids"]) & set(p["uids"]))
-            return {"verified": good and len(after) == len(parts), "now": now,
-                    "reply": reply}
+            return {"verified": good, "now": now, "reply": reply}
 
         original = {k: parts[k]["name"] for k in changed}
         try:
@@ -1769,10 +1967,12 @@ def register_generic_tools(mcp):
                 - object_type: e.g. "ePin", "eParameter", "eSchComponent",
                   or a PCB type such as "eTrackObject" (active board,
                   scope "active_doc" only).
-                - filter: Pipe-separated conditions, e.g. "Name=VDD".
+                - filter: Pipe-separated conditions, e.g. "Name=VDD". A
+                  value may contain ';' (Vertices=1,1;2,2).
                 - set: Pipe-separated assignments, e.g.
                   "Location.X=300|Location.Y=-100|Orientation=2". A value
-                  may contain ';' but not '|'.
+                  may contain ';' but not '|'. Board lengths as in
+                  obj_modify: mils, or mm with _mm (Y_mm=44.5).
 
         Returns:
             operations_processed, operations_skipped, total_matched, and
@@ -1791,8 +1991,10 @@ def register_generic_tools(mcp):
         # followed by 8 eNetLabel ops reported operations_processed=4).
         # '~~' cannot occur in an Altium name, filter, or property string.
         # set goes LAST and the script reads everything after ';set=', so a
-        # value may hold ';' (Text=first;second). The fields before it
-        # cannot, and nothing can hold '~~'; same refusal as obj_batch_delete.
+        # value may hold ';' (Text=first;second). filter is read from
+        # ';filter=' up to ';set=', so it may hold ';' too (Vertices=
+        # x1,y1;x2,y2) but not ';set='. scope and object_type cannot, and
+        # nothing can hold '~~'; same refusal as obj_batch_delete.
         op_strings = []
         for i, op in enumerate(operations):
             try:
@@ -1804,9 +2006,9 @@ def register_generic_tools(mcp):
             set_str = op.get("set", "")
             for field, value, delims in (("scope", scope, (";", "~~")),
                                          ("object_type", obj_type, (";", "~~")),
-                                         ("filter", filt, (";", "~~")),
+                                         ("filter", filt, (";set=", "~~")),
                                          ("set", set_str, ("~~",))):
-                hit = [d for d in delims if d in str(value)]
+                hit = [d for d in delims if d in str(value).lower()]
                 if hit:
                     return {"ok": False, "reason":
                             f"operations[{i}].{field} contains '{hit[0]}', a "
@@ -1818,9 +2020,17 @@ def register_generic_tools(mcp):
                 return {"ok": False, "reason":
                         f"operations[{i}] needs object_type and set; "
                         "nothing was sent", "operations_processed": 0}
+            unsupported = _readonly_pcb_modify(obj_type, set_str)
+            if unsupported:
+                return _modify_preflight_failure(operations, i, unsupported)
             bad = filter_problem(filt)
             if bad:
                 return bad_filter(bad, operations_processed=0)
+            set_str, bad = _set_in_mils(set_str, obj_type)
+            if bad:
+                return {"ok": False, "error": "BAD_SET", "reason":
+                        f"operations[{i}].set: {bad}; nothing was sent",
+                        "operations_processed": 0}
             op_strings.append(
                 f"scope={scope};object_type={obj_type};"
                 f"filter={filt};set={set_str}"
@@ -1838,6 +2048,7 @@ def register_generic_tools(mcp):
     async def obj_run_process(
         process_name: str,
         parameters: str = "",
+        launcher: bool = False,
     ) -> dict[str, Any]:
         """Run an Altium process command via the generic primitive layer.
 
@@ -1852,6 +2063,10 @@ def register_generic_tools(mcp):
                 (AUTOROUTER_NOT_ALLOWED) unless the user has set "Altium
                 autorouter" to Allowed on the Config tab: route with
                 pcb_route_brief and pcb_route_round.
+            launcher: True sends it through Altium's command launcher
+                instead, with the view in front as its context and the
+                parameters as one text (the reply names that view's
+                document). The same refusals apply.
 
         Returns:
             Dictionary with execution result. Success means the process
@@ -1868,13 +2083,19 @@ def register_generic_tools(mcp):
                     "reason": refusal, "process": process_name}
 
         bridge = get_bridge()
-        result = await bridge.send_command_async(
-            "generic.run_process",
-            {
-                "process": process_name,
-                "params": parameters,
-            },
-        )
+        if launcher:
+            result = await bridge.send_command_async(
+                "generic.launch_command",
+                {"command": process_name, "parameters": parameters},
+            )
+        else:
+            result = await bridge.send_command_async(
+                "generic.run_process",
+                {
+                    "process": process_name,
+                    "params": parameters,
+                },
+            )
         if isinstance(result, dict):
             out = {"success": True, **result}
         elif result:
@@ -2075,11 +2296,13 @@ def register_generic_tools(mcp):
               - sch_pin_count, pcb_pin_count
               - matched (count of pins present on both sides)
               - sch_only_count, pcb_only_count
-              - in_sync (True only when both sides list the same pins
-                AND the net exists on at least one side)
+              - in_sync (True only when every pin's pads are on the net
+                and no other pad is, AND the net exists on at least one
+                side; a footprint's pin map says which pads a pin has)
               - sch_pins[], pcb_pins[], each entry is
                 "Designator.PinNumber"
-              - sch_only[] (missing from the board), pcb_only[] (on
+              - sch_only[] (missing from the board; "D7.A (pad D7.2)"
+                where a pin map puts it on another pad), pcb_only[] (on
                 the board only)
         """
         bridge = get_bridge()
@@ -2244,19 +2467,73 @@ def register_generic_tools(mcp):
         return result
 
     @mcp.tool()
-    async def proj_get_unconnected_pins() -> dict[str, Any]:
-        """Find unconnected/floating pins in the focused project.
+    async def proj_get_unconnected_pins(project_path: str = "") -> dict[str, Any]:
+        """Find unconnected/floating pins in a project.
 
-        Compiles the project first.
+        Compiles the project first. A pin is floating when it has no net,
+        a '?' net, or a net of its own that nothing names (no label, port,
+        power port, sheet entry or off-sheet connector). Refused
+        (NO_PROJECT_SHEETS) when the project has no schematic sheets, as
+        happens when a library is in front and no project_path is given.
+
+        Args:
+            project_path: The .PrjPcb. Default: the focused project.
 
         Returns:
-            Dictionary with "count" and "unconnected_pins" array, each entry
-            having designator, pin_number, pin_name, and sheet path
+            "count", "project", "sheets_examined" and "unconnected_pins",
+            each with designator, pin_number, pin_name and sheet path.
         """
+        params = {"project_path": project_path} if project_path else {}
         bridge = get_bridge()
         result = await bridge.send_command_async(
-            "generic.get_unconnected_pins", {}, timeout=60.0
+            "generic.get_unconnected_pins", params, timeout=60.0
         )
+        return result
+
+    @mcp.tool()
+    async def sch_save_copy_as(
+        target_path: str,
+        source_path: str = "",
+        overwrite: bool = False,
+        add_to_project: str = "",
+    ) -> dict[str, Any]:
+        """Write an open schematic sheet to another path, as File > Save
+        Copy As.
+
+        The copy holds the sheet as it is in Altium, unsaved edits
+        included; the open sheet keeps its path, project and modified
+        state. Altium writes the file. Refused: a target open in Altium,
+        a folder that does not exist, an existing target unless
+        ``overwrite``.
+
+        Args:
+            target_path: Full path of the .SchDoc to write.
+            source_path: The open sheet to copy. Default: the schematic
+                in front.
+            overwrite: Replace a target that exists.
+            add_to_project: A .PrjPcb to add the copy to. Empty adds it
+                to none.
+
+        Returns:
+            {"source", "target", "target_existed", "written",
+            "source_modified"}, with ``added_to_project`` when asked.
+            ``written`` is read from the target's file time.
+        """
+        if not target_path.lower().endswith(".schdoc"):
+            return {"ok": False, "written": False,
+                    "reason": "target_path is a .SchDoc; nothing was written"}
+        params: dict[str, Any] = {"target_path": target_path}
+        if source_path:
+            params["source_path"] = source_path
+        if overwrite:
+            params["overwrite"] = "true"
+        bridge = get_bridge()
+        result = await bridge.send_command_async("generic.sch_save_copy_as", params)
+        if add_to_project and isinstance(result, dict) and result.get("written"):
+            added = await bridge.send_command_async(
+                "project.add_document",
+                {"document_path": target_path, "project_path": add_to_project})
+            result["added_to_project"] = added
         return result
 
     @mcp.tool()
@@ -2339,6 +2616,241 @@ def register_generic_tools(mcp):
             },
         )
         return result
+
+    @mcp.tool()
+    async def sch_place_group_box(
+        title: str = "",
+        designators: Optional[list[str]] = None,
+        x1: Optional[float] = None,
+        y1: Optional[float] = None,
+        x2: Optional[float] = None,
+        y2: Optional[float] = None,
+        padding_mils: float = 250.0,
+        title_headroom_mils: float = 250.0,
+        line_style: str = "",
+        line_width: Optional[int] = None,
+        color: Optional[int] = None,
+        title_font_id: Optional[int] = None,
+        match_sheet: bool = True,
+        document_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Place a labeled outline box around a schematic circuit group.
+
+        Supply either ``designators`` (auto-sizes around those parts, their
+        visible labels, and attached wire stubs / power ports / net labels)
+        or explicit ``x1, y1, x2, y2`` corners in mils. When ``match_sheet``
+        is True, inherits ``LineStyle``, ``LineWidth``, ``Color``, and the
+        top-left title ``FontId`` from existing group boxes on the sheet
+        (defaulting to a black dashed outline).
+
+        Args:
+            title: Optional heading placed in the top-left corner inside the box.
+            designators: Component designators to enclose (e.g. ``["R1", "C1"]``).
+            x1, y1, x2, y2: Explicit opposite corners in mils (alternative to
+                ``designators``).
+            padding_mils: Margin around enclosed objects on all sides (mils).
+            title_headroom_mils: Extra top margin when ``title`` is non-empty.
+            line_style: ``""`` (match sheet or ``"dashed"``), ``"solid"``,
+                ``"dashed"``, ``"dotted"``, or ``"dash_dot"``.
+            line_width: Size code 1 (small), 2 (medium), or 3 (large); None
+                matches the sheet or defaults to 1.
+            color: BGR color int; None matches the sheet or defaults to 0 (black).
+            title_font_id: Font ID for ``title``; None matches existing group
+                headers or defaults to 1.
+            match_sheet: Reuse existing sheet group-box style when True.
+            document_path: Optional .SchDoc path to focus before placing.
+
+        Returns:
+            ``success``, ``bbox`` (``x1, y1, x2, y2, width, height``), ``title``,
+            ``style``, ``designators_found``, ``not_found``,
+            ``overlaps_existing_boxes``, and ``create_result``.
+        """
+        from eda_agent.design.group_box import (
+            LINE_STYLE_MAP,
+            LINE_STYLE_NAMES,
+            build_group_box_create_ops,
+            compute_group_bounds,
+            extract_group_boxes,
+            find_box_overlaps,
+            infer_sheet_box_style,
+        )
+
+        style_key = line_style.strip().lower()
+        if style_key and style_key not in LINE_STYLE_MAP:
+            return {
+                "success": False,
+                "error": (
+                    f"line_style must be one of {sorted(LINE_STYLE_MAP)} or empty, "
+                    f"got {line_style!r}"
+                ),
+            }
+        if line_width is not None and int(line_width) not in (1, 2, 3):
+            return {
+                "success": False,
+                "error": "line_width must be 1 (small), 2 (medium), or 3 (large)",
+            }
+
+        has_explicit = any(v is not None for v in (x1, y1, x2, y2))
+        if has_explicit and any(v is None for v in (x1, y1, x2, y2)):
+            return {
+                "success": False,
+                "error": "Provide all four of x1, y1, x2, y2 when sizing explicitly",
+            }
+        if not has_explicit and not designators:
+            return {
+                "success": False,
+                "error": "Provide either designators or explicit x1, y1, x2, y2",
+            }
+
+        bridge = get_bridge()
+        focus_err = await _focus_sheet(bridge, document_path)
+        if focus_err is not None:
+            return focus_err
+
+        async def _q(obj_type: str, props: str) -> list[dict[str, Any]]:
+            res = await bridge.send_command_async(
+                "generic.query_objects",
+                {
+                    "object_type": obj_type,
+                    "properties": props,
+                    "scope": "active_doc",
+                    "filter": "",
+                },
+            )
+            if isinstance(res, list):
+                return [r for r in res if isinstance(r, dict)]
+            if isinstance(res, dict):
+                objs = res.get("objects", [])
+                if isinstance(objs, list):
+                    return [r for r in objs if isinstance(r, dict)]
+            return []
+
+        rect_rows = await _q(
+            "eRectangle",
+            "Location.X,Location.Y,Corner.X,Corner.Y,LineStyle,LineWidth,Color,IsSolid",
+        )
+        label_rows = await _q("eLabel", "Text,Location.X,Location.Y,FontId,Color")
+        existing_boxes = extract_group_boxes(rect_rows, label_rows)
+
+        found_designators: list[str] = []
+        not_found: list[str] = []
+        if has_explicit:
+            assert x1 is not None and y1 is not None and x2 is not None and y2 is not None
+            bx1, bx2 = (min(float(x1), float(x2)), max(float(x1), float(x2)))
+            by1, by2 = (min(float(y1), float(y2)), max(float(y1), float(y2)))
+            if bx2 <= bx1 or by2 <= by1:
+                return {
+                    "success": False,
+                    "error": "x1/x2 and y1/y2 must define a non-degenerate rectangle",
+                }
+        else:
+            comp_rows = await _q(
+                "eSchComponent",
+                "Designator.Text,BoundingRectangle.X1,BoundingRectangle.Y1,"
+                "BoundingRectangle.X2,BoundingRectangle.Y2,Location.X,Location.Y,"
+                "VisibleLabels",
+            )
+            desig_rows = await _q(
+                "eDesignator",
+                "Text,BoundingRectangle.X1,BoundingRectangle.Y1,"
+                "BoundingRectangle.X2,BoundingRectangle.Y2,IsHidden",
+            )
+            wire_rows = await _q(
+                "eWire",
+                "Vertex.1.X,Vertex.1.Y,Vertex.2.X,Vertex.2.Y",
+            )
+            port_rows = await _q(
+                "ePowerObject",
+                "Text,Location.X,Location.Y,BoundingRectangle.X1,"
+                "BoundingRectangle.Y1,BoundingRectangle.X2,BoundingRectangle.Y2",
+            )
+            netlabel_rows = await _q(
+                "eNetLabel",
+                "Text,Location.X,Location.Y,BoundingRectangle.X1,"
+                "BoundingRectangle.Y1,BoundingRectangle.X2,BoundingRectangle.Y2",
+            )
+            bounds, found_designators, not_found = compute_group_bounds(
+                designators or [],
+                comp_rows,
+                desig_rows,
+                wire_rows,
+                port_rows,
+                netlabel_rows,
+                padding_mils=padding_mils,
+                title_headroom_mils=title_headroom_mils,
+                has_title=bool(title.strip()),
+            )
+            if bounds is None:
+                return {
+                    "success": False,
+                    "error": "None of the requested designators were found on the sheet",
+                    "not_found": not_found,
+                }
+            bx1, by1, bx2, by2 = bounds
+
+        inferred = (
+            infer_sheet_box_style(existing_boxes)
+            if match_sheet
+            else {
+                "line_style": 1,
+                "line_width": 1,
+                "color": 0,
+                "title_font_id": 1,
+                "title_color": 0,
+                "matched_sheet": False,
+            }
+        )
+        final_style = LINE_STYLE_MAP[style_key] if style_key else inferred["line_style"]
+        final_width = int(line_width) if line_width is not None else inferred["line_width"]
+        final_color = int(color) if color is not None else inferred["color"]
+        final_font = (
+            int(title_font_id)
+            if title_font_id is not None
+            else inferred["title_font_id"]
+        )
+        final_title_color = (
+            int(color) if color is not None else inferred["title_color"]
+        )
+
+        overlaps = find_box_overlaps((bx1, by1, bx2, by2), existing_boxes)
+        ops = build_group_box_create_ops(
+            bx1, by1, bx2, by2,
+            line_style=final_style,
+            line_width=final_width,
+            color=final_color,
+            title=title,
+            title_font_id=final_font,
+            title_color=final_title_color,
+        )
+        create_result = await obj_batch_create(ops)
+        ok = bool(
+            isinstance(create_result, dict)
+            and create_result.get("failed", 0) == 0
+            and create_result.get("created", 0) == len(ops)
+        )
+        return {
+            "success": ok,
+            "bbox": {
+                "x1": bx1,
+                "y1": by1,
+                "x2": bx2,
+                "y2": by2,
+                "width": round(bx2 - bx1, 2),
+                "height": round(by2 - by1, 2),
+            },
+            "title": title.strip(),
+            "style": {
+                "line_style": LINE_STYLE_NAMES.get(final_style, str(final_style)),
+                "line_width": final_width,
+                "color": final_color,
+                "title_font_id": final_font,
+                "matched_sheet": inferred["matched_sheet"],
+            },
+            "designators_found": found_designators,
+            "not_found": not_found,
+            "overlaps_existing_boxes": overlaps,
+            "create_result": create_result,
+        }
 
     @mcp.tool()
     async def sch_place_line(
@@ -2555,6 +3067,7 @@ def register_generic_tools(mcp):
         custom_width: int = 0,
         custom_height: int = 0,
         orientation: str = "",
+        reopen: bool = True,
     ) -> dict[str, Any]:
         """Set the sheet size / template style of the active schematic.
 
@@ -2562,14 +3075,21 @@ def register_generic_tools(mcp):
         (A-E, A0-A4, Letter, Legal, Tabloid) or "Custom" with explicit
         width and height in mils. Give ``style``, ``orientation`` or both.
 
+        Saves the sheet, closes it and opens it again: ERC keeps judging
+        a sheet by its old frame until then. ``reopen=False`` changes the
+        size and writes nothing. With the dashboard's Saving switch off
+        the save is refused and the sheet stays open as it is;
+        ``reopened`` says which happened.
+
         Args:
             style: Sheet size name, e.g. "A", "A3", "A4", "Letter", "Custom"
             custom_width: Custom sheet width in mils (only if style="Custom")
             custom_height: Custom sheet height in mils (only if style="Custom")
             orientation: "landscape" or "portrait"; empty leaves it as is
+            reopen: False leaves the sheet unsaved and open.
 
         Returns:
-            Dictionary confirming the style change
+            Dictionary confirming the style change, with ``reopened``.
         """
         orientation = orientation.strip().lower()
         if orientation not in ("", "landscape", "portrait"):
@@ -2587,7 +3107,8 @@ def register_generic_tools(mcp):
         bridge = get_bridge()
         result = await bridge.send_command_async("generic.set_sheet_size", params)
         if isinstance(result, dict) and result.get("success") is not False:
-            result["reopened"] = await _reopen_sheet(bridge)
+            result["reopened"] = (await _reopen_sheet(bridge) if reopen
+                                  else dict(_NOT_REOPENED))
         return result
 
     @mcp.tool()
@@ -2611,7 +3132,8 @@ def register_generic_tools(mcp):
         """Read, or set, the active sheet's reference zones and where they
         are counted from, margin, border style, template graphics, title
         block, border, sheet and border colours and document font. Call
-        with nothing to read.
+        with nothing to read. With a schematic library in front only
+        sheet_color and border_color apply.
 
         On a standard sheet size the zones and margin follow the size, so
         zones_x, zones_y and margin_width do not take; the custom_* ones
@@ -2855,7 +3377,9 @@ def register_generic_tools(mcp):
         larger sheet size, then shifts if that is still needed. A sheet
         drawn from a template is not enlarged here: ``to_template`` names
         the same-family template to move it to. ``actions`` lists what was
-        done and the reply is the audit after it.
+        done and the reply is the audit after it. An enlarge SAVES the
+        sheet and reopens it, as sch_set_sheet_size does, unless the
+        dashboard's Saving switch is off.
         """
         from eda_agent.design.sheet_fit import Box, fit_report
 
@@ -3296,7 +3820,10 @@ def register_generic_tools(mcp):
             filter: Pipe-separated property=value conditions (AND logic)
 
         Returns:
-            Dictionary with count of copied objects
+            ``copied`` and ``selected`` (the objects that matched and were
+            selected) and ``process`` (the Altium command run on them, empty
+            when nothing matched). Altium does not report what the command
+            put on the clipboard.
         """
         bridge = get_bridge()
         result = await bridge.send_command_async(
@@ -3556,6 +4083,8 @@ def register_generic_tools(mcp):
         cutter_grid_multiple: Optional[int] = None,
         cutter_fixed_length: Optional[int] = None,
         physical_view_dim_level: Optional[int] = None,
+        dot_grid: Optional[bool] = None,
+        grid_color: Optional[str] = None,
     ) -> dict[str, Any]:
         """Read, or set, the schematic editor's preferences.
 
@@ -3564,25 +4093,20 @@ def register_generic_tools(mcp):
 
         Args:
             snap_to_electrical_grid: Pull wire ends onto pins and wires.
-            electrical_grid_distance: How far they are pulled (Altium's
-                number).
+            electrical_grid_distance: How far they are pulled (Altium's number).
             drag_orthogonal: Wires stay at right angles when dragging.
             components_cut_wires: A part dropped on a wire cuts it.
             optimize_wires: Join and trim overlapping wires.
-            single_slash_negation: One leading backslash bars the
-                whole name.
+            single_slash_negation: One leading backslash bars the whole name.
             convert_special_strings: Show special strings as values.
             mark_manual_parameters: Mark parameters moved by hand.
             show_pin_direction: Draw each pin's direction arrow.
             auto_zoom: Zoom to a part found by a cross-probe.
             click_clears_selection: A click on empty space clears it.
-            double_click_runs_inspector: Double-click opens the
-                Inspector.
+            double_click_runs_inspector: Double-click opens the Inspector.
             undo_levels: How many steps undo keeps.
-            pin_name_margin: Gap between the body edge and a pin name,
-                in mils.
-            pin_number_margin: Gap from the body edge to a pin number,
-                in mils.
+            pin_name_margin: Gap from the body edge to a pin name, in mils.
+            pin_number_margin: Gap from the body edge to a pin number, in mils.
             multi_part_naming: How multi-part designators are written
                 (Altium's number: U1A, U1:1 ...).
             increment_primary: The step for repeated placement, e.g. "1".
@@ -3591,30 +4115,28 @@ def register_generic_tools(mcp):
             signal_ground_name: Net name of a new signal ground port.
             earth_name: Net name of a new earth port.
             expand_designators / expand_net_labels / expand_ports /
-                expand_sheet_number / expand_document_number: In a
-                multi-channel design, show these as they are on each
-                channel rather than as drawn.
-            watermark_read_only_sheets: Mark sheets that cannot be
-                edited.
+                expand_sheet_number / expand_document_number: In a multi-channel
+                design, show these as they are on each channel, not as drawn.
+            watermark_read_only_sheets: Mark sheets that cannot be edited.
             always_drag: Moving a part drags its wires along.
             use_printer_fonts: Draw text with the printer's fonts.
             default_template: The template file new sheets start from.
             increment_drops_leading_zero: Repeated placement drops a
                 leading zero (R09 is followed by R10, not R010).
-            ctrl_double_click_goes_down: Ctrl + double-click on a sheet
-                symbol opens the sheet below.
-            confirm_selection_memory_clear: Ask before a selection
-                memory is cleared.
+            ctrl_double_click_goes_down: Ctrl + double-click opens a sheet symbol's sheet.
+            confirm_selection_memory_clear: Ask before a selection memory is cleared.
             allow_device_sheet_editing: Device sheets may be edited.
             watermark_device_sheets: Mark device sheets.
             cutter_grid_multiple: The wire cutter's length in snap grids.
             cutter_fixed_length: The wire cutter's fixed length, in mils.
             physical_view_dim_level: How far the physical view dims what
                 is not in focus (Altium's number).
+            dot_grid: Draw the visible grid as dots, not lines.
+            grid_color: The grid's colour, "#RRGGBB".
 
         Returns:
-            ``options`` (each option by these names), ``changed``,
-            ``not_applied``, ``refused`` and ``unknown``.
+            ``options`` (by name, with ``grid_color_bgr``), ``changed``,
+            ``redrawn``, ``not_applied``, ``refused`` and ``unknown``.
         """
         values = {
             "snap_to_electrical_grid": snap_to_electrical_grid,
@@ -3655,7 +4177,13 @@ def register_generic_tools(mcp):
             "cutter_grid_multiple": cutter_grid_multiple,
             "cutter_fixed_length": cutter_fixed_length,
             "physical_view_dim_level": physical_view_dim_level,
+            "dot_grid": dot_grid,
+            "grid_color": None,
         }
+        if grid_color is not None and grid_color.strip():
+            values["grid_color"] = _hex_to_bgr(grid_color)
+            if values["grid_color"] is None:
+                return {"ok": False, "reason": f"grid_color {grid_color!r} is not #RRGGBB"}
         for key, value in values.items():
             if isinstance(value, int) and not isinstance(value, bool) and value < 0:
                 return {"ok": False, "reason": f"{key} is 0 or more"}
@@ -3671,6 +4199,9 @@ def register_generic_tools(mcp):
             for key in _SCH_MARGINS:
                 if isinstance(options.get(key), int):
                     options[key] = options[key] / 10000
+            if "grid_color" in options:
+                options["grid_color_bgr"] = options["grid_color"]
+                options["grid_color"] = _bgr_to_hex(options["grid_color"])
         return reply
 
     @mcp.tool()
@@ -3942,7 +4473,8 @@ def register_generic_tools(mcp):
 
         Returns:
             ``placed``, ``failed``, ``total`` and ``connectors`` [{designator,
-            lib_reference, placed, problem, pin_ends [{pin, name, x, y}]}].
+            lib_reference, placed, problem, pin_ends [{pin, name, x, y}]}];
+            ``libraries_unsaved`` as in sch_place_components.
         """
         ops: list[str] = []
         for c in connectors:
@@ -4154,10 +4686,15 @@ def register_generic_tools(mcp):
     @mcp.tool()
     async def proj_replace_component(
         designator: str,
-        new_lib_ref: str,
+        new_lib_ref: str = "",
         new_library: str = "",
         library_path: str = "",
         allow_pin_changes: bool = False,
+        design_item_id: str = "",
+        vault: str = "",
+        lib_identifier_kind: Optional[int] = None,
+        all_parts: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
         """Replace a part on the active sheet with another library part.
 
@@ -4167,6 +4704,11 @@ def register_generic_tools(mcp):
         and UniqueId carry over, so the board keeps its link. A pin that
         would move or disappear refuses the swap with nothing changed
         (``PIN_MISMATCH``), unless ``allow_pin_changes``.
+
+        Given a Design Item ID the part is swapped the same way for that
+        Workspace (managed) item, loaded as sch_place_vault_components
+        loads one, with its own parameters and revision; ``linked`` says
+        it reads back its Workspace link.
 
         Without ``library_path`` only the library link changes
         (LibReference, DesignItemId, library name); the symbol, pins and
@@ -4181,23 +4723,59 @@ def register_generic_tools(mcp):
             library_path: .SchLib holding ``new_lib_ref``; swaps the symbol.
             allow_pin_changes: Swap even when pins move or disappear; the
                 wires on those pins are then left unconnected.
+            design_item_id: A Workspace item to swap the part for, with
+                its revision ("CMP-001-00012-3"), to move a part to it.
+            vault: The Workspace name; usually read off managed parts on
+                an open sheet. If refused, ask the user, don't invent it.
+            lib_identifier_kind: Load kind, default 4 (VaultName).
+            all_parts: Swap every part of a multi-part device, on all
+                sheets of the focused project. All are compared first, and
+                none is swapped if a pin of any would move.
+            dry_run: Change nothing; the reply has the pins and links as
+                after a swap. Needs ``library_path`` or a Design Item ID.
 
         Returns:
-            ``symbol_replaced``. After a swap: ``pins_kept``,
+            ``symbol_replaced``, and with ``all_parts`` one entry per
+            symbol in ``parts``. After a swap: ``old_design_item_id``,
+            ``old_revision_guid``, ``pins_kept``,
             ``pins_missing``, ``pins_moved``, ``pins_added``,
             ``parameters_not_on_new_symbol`` (old parameters the new
-            symbol lacks, not copied) and ``unique_id_kept``.
+            symbol lacks, not copied), ``unique_id_kept``, and the new
+            part's Design Item ID, ``vault_guid``, ``item_guid``,
+            ``revision_guid`` and ``linked``; ``libraries_unsaved`` as
+            in sch_place_components.
         """
+        if not new_lib_ref and not design_item_id:
+            return {"ok": False, "reason": "give new_lib_ref, or design_item_id "
+                    "for a Workspace item; nothing was changed"}
+        if design_item_id and library_path:
+            return {"ok": False, "reason": "give library_path or design_item_id, "
+                    "not both; nothing was changed"}
+        if (all_parts or dry_run) and not (design_item_id or library_path):
+            return {"ok": False, "reason": "all_parts and dry_run compare symbols, "
+                    "so they need library_path or design_item_id; "
+                    "nothing was changed"}
         bridge = get_bridge()
-        params = {
-            "designator": designator,
-            "new_lib_ref": new_lib_ref,
-        }
+        params: dict[str, Any] = {"designator": designator}
+        if new_lib_ref:
+            params["new_lib_ref"] = new_lib_ref
         if new_library:
             params["new_library"] = new_library
+        if design_item_id:
+            params["design_item_id"] = design_item_id
+            params["allow_pin_changes"] = "true" if allow_pin_changes else "false"
+            if vault:
+                params["vault"] = vault
+            if lib_identifier_kind is not None:
+                params["lib_identifier_kind"] = str(int(lib_identifier_kind))
         if library_path:
             params["library_path"] = library_path
             params["allow_pin_changes"] = "true" if allow_pin_changes else "false"
+        if all_parts:
+            from .part_swap import swap_every_part
+            return await swap_every_part(bridge, params, dry_run)
+        if dry_run:
+            params["dry_run"] = "true"
         result = await bridge.send_command_async(
             "generic.replace_component", params
         )
@@ -4246,8 +4824,10 @@ def register_generic_tools(mcp):
             footprint: footprint name for the current footprint model.
             footprint_library: .PcbLib the footprint model points at.
             sheet_path: open .SchDoc; empty = the focused sheet.
-            all_sheets: every open schematic of the focused project.
-            dry_run: report what would change, write nothing.
+            all_sheets: every open schematic of the focused project;
+                ``sheets_not_open`` names the ones not looked at.
+            dry_run: write nothing; ``after`` is the link each part would
+                get, ``would_change`` how many differ.
             verify: check the target before writing (default True).
         """
         import os
@@ -4329,8 +4909,20 @@ def register_generic_tools(mcp):
             replies.append(reply)
             for part in (reply or {}).get("parts", []) or []:
                 found.add(part.get("designator"))
+                if dry_run and isinstance(part.get("before"), dict):
+                    # The script writes nothing and reads the part again, so
+                    # its ``after`` was the link as it is.
+                    part["after"] = _relinked(part["before"], params)
+        # A sheet that is not open was not looked at. With every part found
+        # on the open ones that is no failure, but it is said: a multi-part
+        # symbol can have another of its parts there.
+        closed = [r.get("sheet_path") for r in replies
+                  if r.get("error") == "SHEET_NOT_OPEN"] if all_sheets else []
+        all_found = not [d for d in names if d not in found]
         out = {
-            "success": all(r.get("success") for r in replies) and bool(found),
+            "success": bool(found) and all(
+                r.get("success") or (all_found and r.get("error") == "SHEET_NOT_OPEN"
+                                     and all_sheets) for r in replies),
             "dry_run": dry_run, "kind": kind or None,
             "lib_ref": lib_ref or None, "footprint": footprint or None,
             "matched": sum(int(r.get("matched", 0)) for r in replies),
@@ -4345,6 +4937,12 @@ def register_generic_tools(mcp):
         if row is not None:
             out["dblib_row"] = {k: row.get(k) for k in
                                 ("symbol_ref", "symbol_library", "footprints")}
+        if dry_run:
+            out["would_change"] = sum(
+                1 for p in out["parts"]
+                if isinstance(p.get("before"), dict) and p["before"] != p.get("after"))
+        if closed:
+            out["sheets_not_open"] = closed
         if not dry_run and out["changed"]:
             out["next_step"] = ("the link changed; app_update_from_libraries "
                                 "brings the sheet's symbol and parameters "
@@ -4557,7 +5155,9 @@ def register_generic_tools(mcp):
         text. A newline becomes Altium's own line break; a text with no
         newline may type ``\\n`` for one instead. The style is set before
         the frame is placed, so a table of filled cells needs no search
-        and restyle afterwards.
+        and restyle afterwards. AD 23.3.1 drops a ``~`` from a text frame
+        when the sheet is next loaded from its file (AD 26.12 keeps it):
+        the reply says so (``tilde``).
 
         Args:
             x1, y1, x2, y2: The two rectangle corners in mils.
@@ -4611,6 +5211,13 @@ def register_generic_tools(mcp):
                 if key in style:
                     style[key + "_bgr"] = style[key]
                     style[key] = _bgr_to_hex(style[key])
+        if isinstance(reply, dict) and "~" in text:
+            reply["tilde"] = (
+                "the text holds '~'. It shows and reads back now. AD 23.3.1 "
+                "saved it as '~~' and dropped it when the sheet was loaded "
+                "from its file again: 'within ~10 mm' came back as 'within "
+                "10 mm'. AD 26.12 keeps it. On an older Altium, write the "
+                "word instead ('about', 'approx.')")
         return reply
 
     @mcp.tool()
@@ -4953,7 +5560,8 @@ def register_generic_tools(mcp):
                 - object_type: Altium type name (e.g. "eNetLabel",
                   "eJunction", "eNoERC").
                 - properties: pipe-separated ``Name=Value`` list, same
-                  format as ``obj_create`` accepts.
+                  format as ``obj_create`` accepts. A value may contain
+                  ';' but not '|' or '~~'.
                 - container: "document" (default) or "component" (for
                   library-symbol contents when a lib is active).
 
@@ -4995,16 +5603,24 @@ def register_generic_tools(mcp):
             if not obj_type:
                 return {"ok": False, "reason": f"operations[{i}] needs "
                         "object_type; nothing was sent", "created": 0}
-            # `properties` is PIPE-separated ("Text=X|Location.X=100"),
-            # so ";" is not a legitimate separator inside it and "=" is.
-            # payload_safe leaves "=" alone for exactly that reason.
-            fields = [
-                f"scope={payload_safe(scope)}",
-                f"object_type={payload_safe(obj_type)}",
-                f"properties={payload_safe(props)}",
-            ]
+            # properties goes LAST and the script reads everything after
+            # ';properties=', so a value may hold ';' (Text=first;second),
+            # as set does in obj_batch_modify. The other fields cannot,
+            # and nothing can hold '~~'; same refusal as there.
+            for field, value, delims in (("object_type", obj_type, (";", "~~")),
+                                         ("container", container, (";", "~~")),
+                                         ("properties", props, ("~~",))):
+                hit = [d for d in delims if d in str(value)]
+                if hit:
+                    return {"ok": False, "reason":
+                            f"operations[{i}].{field} contains '{hit[0]}', a "
+                            "batch delimiter the wire format cannot carry "
+                            "there; nothing was sent",
+                            "created": 0}
+            fields = [f"scope={scope}", f"object_type={obj_type}"]
             if container:
-                fields.append(f"container={payload_safe(container)}")
+                fields.append(f"container={container}")
+            fields.append(f"properties={props}")
             op_strs.append(";".join(fields))
 
         if not op_strs:
@@ -5035,7 +5651,8 @@ def register_generic_tools(mcp):
                   and takes only scope "active_doc").
                 - filter: pipe-separated ``PropName=Value`` filter
                   conditions (AND logic), same format as
-                  ``obj_delete``. An EMPTY filter deletes every object
+                  ``obj_delete``; a value may contain ';'
+                  (Vertices=1,1;2,2). An EMPTY filter deletes every object
                   of that type in that scope.
             confirm_delete_all: required when any operation has an empty
                 filter; otherwise nothing is sent.
@@ -5065,15 +5682,17 @@ def register_generic_tools(mcp):
             # confirm_delete_all guard below never saw, and an
             # unfiltered delete rides in unconfirmed. Refuse rather than
             # strip: stripping can produce a different valid value.
-            for field, value in (("scope", scope),
-                                 ("object_type", obj_type),
-                                 ("filter", filt)):
-                if ";" in str(value) or "~~" in str(value):
+            # filter goes last and is read to the end of its op, so it
+            # may hold ';' (a signal harness's Vertices=x1,y1;x2,y2).
+            for field, value, delims in (("scope", scope, (";", "~~")),
+                                         ("object_type", obj_type, (";", "~~")),
+                                         ("filter", filt, ("~~",))):
+                if any(d in str(value) for d in delims):
                     return {"ok": False, "reason":
-                            f"operations[{i}].{field} contains ';' or "
-                            "'~~', which are the batch delimiters; the "
-                            "wire format cannot carry them, so this "
-                            "batch is refused rather than reshaped",
+                            f"operations[{i}].{field} contains "
+                            f"{' or '.join(repr(d) for d in delims)}, the "
+                            "batch delimiter; the wire format cannot carry "
+                            "it, so this batch is refused rather than reshaped",
                             "operations_processed": 0}
             if not obj_type:
                 return {"ok": False, "reason": f"operations[{i}] needs "
@@ -5119,7 +5738,7 @@ def register_generic_tools(mcp):
     ) -> dict[str, Any]:
         """Place MANY wire segments on the active schematic in ONE call.
 
-        NOT THE WAY TO WIRE A SHEET: sch_draw_template draws a whole
+        Not the way to wire a sheet: sch_draw_template draws a whole
         block from a template, with the pin ends worked out and the
         wiring checked. Use this for a few segments on an existing sheet.
 
@@ -5155,7 +5774,7 @@ def register_generic_tools(mcp):
     ) -> dict[str, Any]:
         """Place MANY schematic components from libraries in ONE call.
 
-        NOT THE WAY TO DRAW A SCHEMATIC: four or more parts onto a sheet
+        Not the way to draw a schematic: four or more parts onto a sheet
         with two or fewer is refused. sch_draw_template draws a whole
         block from a template. Use this to add parts to an existing sheet.
         Parts land on the ACTIVE sheet unless ``document_path`` is given;
@@ -5178,10 +5797,14 @@ def register_generic_tools(mcp):
                 per part in ``tidied``.
 
         Returns:
-            Dict with placed, failed, total counts and footprints_chosen;
+            Dict with placed, failed, total counts, footprints_chosen, and
+            placed_bboxes (per-part visual bbox, body_bbox, visible_labels);
             footprint_issues lists a part whose symbol has no model of
             that name (with the models it has) or whose choice did not
             take. Such a part is placed on its library's model.
+            ``libraries_unsaved`` lists a library that had unsaved edits:
+            on AD 23.3 its parts are placed as last SAVED, without pins or
+            graphics added since. Save it and place again.
         """
         refusal = _unknown_keys_refusal(
             placements, PLACEMENT_KEYS,

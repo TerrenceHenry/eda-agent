@@ -47,6 +47,7 @@ removing these policies requires an explicit decision by the fork owner.
 
 ## Historical native test builds
 
+The [AD21 verification history](AD21_VERIFICATION.md) records the native results.
 These versions identify earlier Altium Designer 21.4.1.30 test runs.
 Use [Release verification](RELEASE_VERIFICATION.md) for the current bridge version.
 

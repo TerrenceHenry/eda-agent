@@ -17,6 +17,19 @@ gen = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(gen)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _preserve_backend():
+    # These module fixtures register several backends before the per-test
+    # guard in conftest runs. Restore the caller's backend after the module.
+    from eda_agent.core import backends
+
+    previous = backends._REGISTERED
+    try:
+        yield
+    finally:
+        backends._REGISTERED = previous
+
+
 @pytest.fixture(scope="module")
 def reference():
     return gen.build_reference()

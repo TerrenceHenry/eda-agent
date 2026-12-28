@@ -87,6 +87,9 @@ _CATEGORY_BY_PREFIX = (
     ("datasheet_", "parts"),
     # Altium 365 through its own API or Nexar; no editor involved.
     ("altium365_", "altium365"),
+    # Filtered bulk read / write of one object kind on any document, by
+    # object type like the obj_ tools.
+    ("rows_", "generic"),
 )
 
 # Tools every one of whose bridge commands the in-repo Altium simulator
@@ -131,7 +134,8 @@ _SIMULATOR_TOOLS = frozenset({
     "pcb_get_components", "pcb_get_nets", "pcb_get_unrouted_nets",
     "pcb_get_vias", "pcb_move_components", "pcb_place_components",
     "pcb_place_tracks", "pcb_place_via", "pcb_run_drc",
-    "proj_add_document", "proj_annotate", "proj_close", "proj_compile",
+    "proj_add_document", "proj_annotate", "proj_close", "proj_compare_netlist",
+    "proj_compile",
     "proj_create", "proj_cross_probe", "proj_export_bom_html",
     "proj_export_netlist", "proj_export_pdf", "proj_get_board_info",
     "proj_get_bom", "proj_get_component_info", "proj_get_focused",
@@ -139,7 +143,8 @@ _SIMULATOR_TOOLS = frozenset({
     "proj_import_from_kicad", "proj_list_documents", "proj_list_open", "proj_list_variants", "proj_open",
     "proj_remove_document", "proj_run_output", "proj_save",
     "proj_set_parameter", "proj_update_from_libraries",
-    "sch_place_comment", "sch_tidy_port_references",
+    "sch_place_comment", "sch_place_group_box",
+    "sch_tidy_port_references",
 })
 # "parts" queries part providers (registries, local KiCad libraries)
 # and never touches the Altium bridge, so it works with no Altium
@@ -156,13 +161,18 @@ _OFFLINE_SUBSTRINGS = ("_calc_", "calc_", "_compute_", "compute_")
 # the package checks compute over a package description and never reach an
 # editor, so they work with nothing running.
 _OFFLINE_BY_NAME = frozenset({"footprint_check_package",
-                              "footprint_render_package"})
+                              "proj_prepare_assembly_cpl",
+                              "footprint_render_package",
+                              "footprint_check_3d_model",
+                              "footprint_compare_pinout"})
 
 # ...except calculators that read their input FROM THE BOARD. The
 # substring rule above assumes a calc tool is pure maths; these query
 # Altium first, so reporting them as offline sends anyone filtering for
 # "works without Altium" straight into a bridge error.
-_CALC_NEEDS_BRIDGE = frozenset({"pcb_calc_polygon_area"})
+_CALC_NEEDS_BRIDGE = frozenset({"pcb_calc_polygon_area",
+                                # Altium's own solver, on the open board.
+                                "pcb_compute_impedance"})
 
 # design_* tools that are pure Python (per the design-agent surface: plan
 # authoring, analysis, and derivation all run offline). The bridge-backed
@@ -193,13 +203,26 @@ INTERACTION_OVERRIDES = {
     "app_document_owners": READONLY,
     "app_claim_document": READONLY,
     "app_release_document": READONLY,
+    # The bridge's record of unsaved documents: reading it, or clearing
+    # its lost list, writes nothing to a design.
+    "app_edited_documents": READONLY,
+    # A project's documents by full path (#428): a read.
+    "app_get_project_files": READONLY,
     # Reads the rules, or keeps an approved copy beside the board: nothing
     # in the design changes.
     "pcb_drc_rules": READONLY,
+    # Reads the objects of one kind; writes nothing.
+    "rows_read": READONLY,
     # Non-suppressible modal dialogs that block the single-threaded loop.
     "proj_sync_pcb": MODAL,          # ECO / Update-PCB dialog
     "proj_sync_schematic": MODAL,    # Update-Schematic dialog
     "pcb_add_teardrops": MODAL,      # Teardrop dialog
+    "pcb_import_dxf": MODAL,         # Import from AutoCAD dialog, answered
+    # Draw a symbol, or read a project's version control binding: no design change.
+    "lib_render_symbol": READONLY,
+    "proj_vcs_status": READONLY,
+    # Brings each sheet to the front to read it; changes nothing in them.
+    "sch_compare_sheets": SILENT,
     "pcb_remove_teardrops": MODAL,   # Teardrop dialog
     # The wizard and its ECO, which block the loop for as long as they
     # are up. This tool is the one that clicks them rather than a human,
@@ -225,7 +248,7 @@ INTERACTION_OVERRIDES = {
     # so it is silent; allow_modal=True still takes the dialog route.
     "pcb_run_drc": SILENT,
     "proj_export_pdf": MODAL,         # Preview PCB / print preview
-    "proj_run_output": MODAL,         # Altium's exporter dialogs
+    "proj_run_output": SILENT,        # answers only; starts no exporter
     # These three raise "Unsaved Changes" whenever the target is dirty, and
     # that one is a WPF dialog whose buttons expose no window handles, so
     # app_press_dialog_button cannot answer it. Keyboard only.
@@ -240,6 +263,10 @@ INTERACTION_OVERRIDES = {
     # board, and reporting it readonly tells anyone filtering for safe
     # operations the opposite of the truth.
     "pcb_create_diff_pair": SILENT,
+    # "_compute_" reads as a pure calculation, but this runs Altium's
+    # impedance solver on the board and, unless told not to, writes the
+    # solved widths and gaps into it.
+    "pcb_compute_impedance": SILENT,
     # Launches Altium's INTERACTIVE polygon mode: the user draws the
     # boundary by clicking. "silent" claimed it had completed a mutation,
     # so an agent would believe a polygon exists when none does.
@@ -265,10 +292,16 @@ INTERACTION_OVERRIDES = {
     # Measures two objects and asks the clearance rule on the pair; writes
     # nothing. The pcb_ prefix alone would call it mutating.
     "pcb_measure_clearance": READONLY,
+    # Waits for the person at Altium to click a point or an object and
+    # reads what it was; nothing is written, so it claims no document.
+    "pcb_pick": READONLY,
     # Reads the Layer Stack Manager's own data for the board (layers with
     # their properties, drill pairs, spans, profiles, optionally its model)
     # and writes nothing; the pcb_ prefix alone would call it silent.
     "pcb_layer_stack_manager": READONLY,
+    # Reads the layer counts, the electrical layers, names looked up and
+    # which layers hold anything; writes nothing.
+    "pcb_layer_info": READONLY,
     # Reads a database library's declared tables and fields. The lib_ prefix
     # does not make that clear to the classifier; it writes nothing.
     "lib_dblib_info": READONLY,
@@ -299,7 +332,11 @@ INTERACTION_OVERRIDES = {
     "altium365_list_library_folders": READONLY, "altium365_list_components": READONLY,
     "altium365_get_component": READONLY, "altium365_read_object": READONLY,
     "altium365_describe_type": READONLY, "altium365_run_query": READONLY,
+    # Offline, but it writes the draft and the review file.
+    "proj_prepare_assembly_cpl": SILENT,
     "footprint_read_ipc_name": READONLY, "lib_verify_ipc_names": READONLY,
+    "footprint_check_3d_model": READONLY,
+    "footprint_compare_pinout": READONLY,
     "lib_check_naming": READONLY, "lib_make_name": READONLY,
     "lib_read_pin_table": READONLY, "design_check_company_rules": READONLY,
     "design_read_rules_export": READONLY, "design_phase_gate": READONLY,

@@ -1,7 +1,7 @@
 object StatusForm: TStatusForm
   Left = 200
   Top = 200
-  BorderIcons = [biSystemMenu, biMinimize]
+  BorderIcons = [biSystemMenu, biMinimize, biMaximize]
   BorderStyle = bsSizeable
   Caption = 'EDA Agent MCP'
   ClientHeight = 600
@@ -21,6 +21,7 @@ object StatusForm: TStatusForm
   PixelsPerInch = 96
   TextHeight = 13
   OnClose = StatusFormClose
+  OnResize = StatusFormResize
   object pnl_Header: TPanel
     Left = 0
     Top = 0
@@ -103,6 +104,15 @@ object StatusForm: TStatusForm
       Font.Style = []
       ParentFont = False
     end
+    object btn_Language: TButton
+      Left = 282
+      Top = 2
+      Width = 46
+      Height = 22
+      Caption = 'Auto'
+      TabOrder = 2
+      OnClick = btn_LanguageClick
+    end
     object btn_Help: TPanel
       Left = 330
       Top = 3
@@ -132,6 +142,7 @@ object StatusForm: TStatusForm
     Align = alTop
     BevelOuter = bvNone
     Color = $00353535
+    OnResize = pnl_KPIsResize
     object pnl_K1: TPanel
       Left = 8
       Top = 8
@@ -320,6 +331,7 @@ object StatusForm: TStatusForm
     Align = alTop
     BevelOuter = bvNone
     Color = $00353535
+    OnResize = pnl_ControlsResize
     object btn_OpenWeb: TPanel
       Left = 8
       Top = 4
@@ -664,6 +676,7 @@ object StatusForm: TStatusForm
     Align = alTop
     BevelOuter = bvNone
     Color = $00404040
+    OnResize = pnl_TabBarResize
     object tab_Log: TPanel
       Left = 4
       Top = 2
@@ -820,6 +833,7 @@ object StatusForm: TStatusForm
       ParentColor = False
       HorzScrollBar.Visible = False
       VertScrollBar.Tracking = True
+      OnResize = scr_ConfigResize
       TabOrder = 0
       object lbl_CfgGrpPerm: TLabel
         Left = 12
@@ -2221,10 +2235,11 @@ object StatusForm: TStatusForm
     Align = alBottom
     BevelOuter = bvNone
     Color = $00404040
+    OnResize = pnl_FooterResize
     object lbl_FooterHint: TLabel
       Left = 8
       Top = 5
-      Width = 60
+      Width = 70
       Height = 14
       AutoSize = False
       Caption = 'Standalone:'
@@ -2236,9 +2251,9 @@ object StatusForm: TStatusForm
       ParentFont = False
     end
     object lbl_LaunchCmd: TLabel
-      Left = 68
+      Left = 78
       Top = 5
-      Width = 272
+      Width = 262
       Height = 14
       AutoSize = False
       EllipsisPosition = epEndEllipsis
@@ -2268,6 +2283,16 @@ object StatusForm: TStatusForm
       TabOrder = 0
       OnClick = btn_CopyCmdClick
     end
+  end
+  object btn_Wake: TButton
+    Left = -100
+    Top = -100
+    Width = 1
+    Height = 1
+    Caption = 'eda_wake'
+    TabOrder = 99
+    TabStop = False
+    OnClick = btn_WakeClick
   end
   object tmr_Spinner: TTimer
     Enabled = False

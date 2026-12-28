@@ -58,6 +58,6 @@ def test_sponsorship_controls_and_handlers_are_removed():
 
 
 def test_every_new_handler_is_defined():
-    for name in ("btn_UpdateClick", "btn_UpdateEnter", "btn_UpdateLeave"):
+    for name in ("btn_LanguageClick", "btn_UpdateClick", "btn_UpdateEnter", "btn_UpdateLeave"):
         assert f"= {name}" in DFM
         assert f"Procedure {name}(Sender : TObject);" in PAS

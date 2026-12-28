@@ -59,7 +59,7 @@ Begin
     If (PropName = 'HolePositiveTolerance') Or (PropName = 'HoleNegativeTolerance') Or
        (PropName = 'PasteMaskExpansionMode') Or (PropName = 'SolderMaskExpansionMode') Or
        (PropName = 'PasteMaskUsePercent') Or (PropName = 'PasteMaskPercent') Or
-       (PropName = 'PasteMaskEnabled') Then Result := 1
+       (PropName = 'PasteMaskEnabled') Or (PropName = 'RemovedPadLayers') Then Result := 1
     Else If PropName = 'IsCounterHole' Then Result := 2
     Else If (PropName = 'BarCodeKind') Or (PropName = 'BarCodeRenderMode') Or
             (PropName = 'BarCodeFullWidth') Or (PropName = 'BarCodeFullHeight') Or
@@ -109,7 +109,12 @@ Begin
             (PropName = 'IsVirtualPin') Then Result := 7
     Else If (PropName = 'OverrideColor') Or (PropName = 'Texture') Or
             (PropName = 'TextureRotation') Then Result := 8
-    Else If (PropName = 'IsPreRoute') Or (PropName = 'UserRouted') Then Result := 9;
+    Else If (PropName = 'IsPreRoute') Or (PropName = 'UserRouted') Then Result := 9
+    { The own fields of an embedded board array, the ones pcb_place_embedded_board }
+    { writes. RowSpacing / ColSpacing are the PITCH, cell to cell (#503).    }
+    Else If (PropName = 'DocumentPath') Or (PropName = 'RowCount') Or
+            (PropName = 'ColCount') Or (PropName = 'RowSpacing') Or
+            (PropName = 'ColSpacing') Then Result := 10;
 End;
 
 { True when Obj is the type that carries PropName. }
@@ -126,7 +131,131 @@ Begin
         Or ((Owner = 6) And (Oid = eComponentObject))
         Or ((Owner = 7) And (Oid = ePadObject))
         Or ((Owner = 8) And (Oid = eComponentBodyObject))
-        Or ((Owner = 9) And ((Oid = eTrackObject) Or (Oid = eArcObject) Or (Oid = eViaObject)));
+        Or ((Owner = 9) And ((Oid = eTrackObject) Or (Oid = eArcObject) Or (Oid = eViaObject)))
+        Or ((Owner = 10) And (Oid = eEmbeddedBoardObject));
+End;
+
+{ RemovedPadLayers: the copper layers a through-hole pad or a via has its   }
+{ shape taken off, comma separated, '' for none. Writing gives the whole     }
+{ list: a layer named in it loses its shape and every other gets it back.    }
+Function PCBRemovedPadLayers(Obj : IPCB_Primitive) : String;
+Var
+    Board : IPCB_Board;
+    Stack : IPCB_LayerStack_V7;
+    LayerObj : IPCB_LayerObject;
+    Pad : IPCB_Pad;
+    Via : IPCB_Via;
+    Lyr : TLayer;
+    Off : Boolean;
+    Names : String;
+Begin
+    Names := '';
+    Board := Obj.Board;
+    If (Board <> Nil) And (Obj.Layer = eMultiLayer) Then
+    Begin
+        Stack := Board.LayerStack_V7;
+        LayerObj := Stack.FirstLayer;
+        While LayerObj <> Nil Do
+        Begin
+            Lyr := LayerObj.LayerID;
+            Off := False;
+            If LayerUtils.IsElectricalLayer(Lyr) Then
+            Begin
+                If Obj.ObjectId = ePadObject Then
+                Begin
+                    Pad := Obj;
+                    Off := Pad.IsPadRemoved(Lyr);
+                End
+                Else
+                Begin
+                    Via := Obj;
+                    If Via.IntersectLayer(Lyr) Then Off := Via.IsPadRemoved(Lyr);
+                End;
+            End;
+            If Off Then
+            Begin
+                If Names <> '' Then Names := Names + ',';
+                Names := Names + LayerDisplayName(Lyr);
+            End;
+            LayerObj := Stack.NextLayer(LayerObj);
+        End;
+    End;
+    Result := Names;
+End;
+
+{ False with nothing written when Obj is not on every layer or a name is no  }
+{ copper layer of the board; False too when a layer does not read back.      }
+Function PCBSetRemovedPadLayers(Obj : IPCB_Primitive; Value : String) : Boolean;
+Var
+    Board : IPCB_Board;
+    Stack : IPCB_LayerStack_V7;
+    LayerObj : IPCB_LayerObject;
+    Pad : IPCB_Pad;
+    Via : IPCB_Via;
+    Lyr : TLayer;
+    Remaining, Name, Wanted : String;
+    P : Integer;
+    Off, Ok : Boolean;
+Begin
+    Ok := False;
+    Board := Obj.Board;
+    If (Board <> Nil) And (Obj.Layer = eMultiLayer) Then
+    Begin
+        Ok := True;
+        Wanted := '|';
+        Remaining := Value;
+        While Remaining <> '' Do
+        Begin
+            P := Pos(',', Remaining);
+            If P = 0 Then
+            Begin
+                Name := Trim(Remaining);
+                Remaining := '';
+            End
+            Else
+            Begin
+                Name := Trim(Copy(Remaining, 1, P - 1));
+                Remaining := Copy(Remaining, P + 1, Length(Remaining));
+            End;
+            If Name <> '' Then
+            Begin
+                Lyr := ResolveLayerId(Board, Name);
+                If (Lyr = eNoLayer) Or (Not LayerUtils.IsElectricalLayer(Lyr)) Then Ok := False
+                Else Wanted := Wanted + IntToStr(Lyr) + '|';
+            End;
+        End;
+        If Ok Then
+        Begin
+            Stack := Board.LayerStack_V7;
+            LayerObj := Stack.FirstLayer;
+            While LayerObj <> Nil Do
+            Begin
+                Lyr := LayerObj.LayerID;
+                If LayerUtils.IsElectricalLayer(Lyr) Then
+                Begin
+                    Off := Pos('|' + IntToStr(Lyr) + '|', Wanted) > 0;
+                    If Obj.ObjectId = ePadObject Then
+                    Begin
+                        Pad := Obj;
+                        If Pad.IsPadRemoved(Lyr) <> Off Then Pad.SetState_IsPadRemoved(Lyr, Off);
+                        If Pad.IsPadRemoved(Lyr) <> Off Then Ok := False;
+                    End
+                    Else
+                    Begin
+                        Via := Obj;
+                        If Via.IntersectLayer(Lyr) Then
+                        Begin
+                            If Via.IsPadRemoved(Lyr) <> Off Then Via.SetState_IsPadRemoved(Lyr, Off);
+                            If Via.IsPadRemoved(Lyr) <> Off Then Ok := False;
+                        End
+                        Else If Off Then Ok := False;
+                    End;
+                End;
+                LayerObj := Stack.NextLayer(LayerObj);
+            End;
+        End;
+    End;
+    Result := Ok;
 End;
 
 { AD21.4.1.30 supports the expansion modes and separate solder masks, but
@@ -149,6 +278,7 @@ Var
     Poly : IPCB_Polygon;
     Comp : IPCB_Component;
     Body : IPCB_ComponentBody;
+    Emb : IPCB_EmbeddedBoard;
     Oid, Tol : Integer;
 Begin
     Result := '';
@@ -157,6 +287,21 @@ Begin
     If UnsupportedPasteMaskProperty(PropName) Then
     Begin
         Result := 'null';
+        Exit;
+    End;
+    If PropName = 'RemovedPadLayers' Then
+    Begin
+        Result := PCBRemovedPadLayers(Obj);
+        Exit;
+    End;
+    If ExtraPCBPropertyOwner(PropName) = 10 Then
+    Begin
+        Emb := Obj;
+        If PropName = 'DocumentPath' Then Result := Emb.DocumentPath
+        Else If PropName = 'RowCount' Then Result := IntToStr(Emb.RowCount)
+        Else If PropName = 'ColCount' Then Result := IntToStr(Emb.ColCount)
+        Else If PropName = 'RowSpacing' Then Result := FloatToJsonStr(CoordToMilsF(Emb.RowSpacing))
+        Else Result := FloatToJsonStr(CoordToMilsF(Emb.ColSpacing));
         Exit;
     End;
     If ExtraPCBPropertyOwner(PropName) = 9 Then
@@ -334,6 +479,7 @@ Var
     Poly : IPCB_Polygon;
     Comp : IPCB_Component;
     Body : IPCB_ComponentBody;
+    Emb : IPCB_EmbeddedBoard;
     Oid, Owner, N : Integer;
     F : Double;
     B, IsBool, IsText, IsInt : Boolean;
@@ -349,6 +495,11 @@ Begin
        (PropName = 'InvRectWidth') Or (PropName = 'InvRectHeight') Then Exit;
     { What the text was typed as; writing Text sets it. }
     If PropName = 'UnderlyingString' Then Exit;
+    If PropName = 'RemovedPadLayers' Then
+    Begin
+        If PCBSetRemovedPadLayers(Obj, Value) Then Result := 1;
+        Exit;
+    End;
     Owner := ExtraPCBPropertyOwner(PropName);
     If ((PropName = 'HolePositiveTolerance') Or (PropName = 'HoleNegativeTolerance'))
         And (LowerCase(Value) = 'unset') Then
@@ -388,7 +539,7 @@ Begin
         (PropName = 'FootprintDescription') Or (PropName = 'DefaultPCB3DModel') Or
         (PropName = 'SwapID_Pad') Or (PropName = 'SwapID_Part') Or
         (PropName = 'SourceDescription') Or (PropName = 'SwappedPadName') Or
-        (PropName = 'Texture');
+        (PropName = 'Texture') Or (PropName = 'DocumentPath');
     IsInt := (PropName = 'BarCodeKind') Or (PropName = 'BarCodeRenderMode') Or
         (PropName = 'MultilineTextAutoPosition') Or (PropName = 'TextPosition') Or
         (PropName = 'TextDimensionUnit') Or (PropName = 'TextPrecision') Or
@@ -399,7 +550,7 @@ Begin
         (PropName = 'OwnerPart_ID') Or (PropName = 'PasteMaskExpansionMode') Or
         (PropName = 'SolderMaskExpansionMode') Or (PropName = 'DrillType') Or
         (PropName = 'BorderSpaceType') Or (PropName = 'TextKind') Or
-        (PropName = 'FontID');
+        (PropName = 'FontID') Or (PropName = 'RowCount') Or (PropName = 'ColCount');
     B := False;
     F := 0;
     N := 0;
@@ -420,7 +571,21 @@ Begin
         Else If (F < 0) And (Owner <> 1) Then Exit;
     End;
 
-    If Owner = 9 Then
+    If Owner = 10 Then
+    Begin
+        { An array has at least one cell, a pitch above zero and a child   }
+        { document; anything else is refused, not written.                 }
+        If (PropName = 'DocumentPath') And (Trim(Value) = '') Then Exit;
+        If ((PropName = 'RowCount') Or (PropName = 'ColCount')) And (N < 1) Then Exit;
+        If ((PropName = 'RowSpacing') Or (PropName = 'ColSpacing')) And (F <= 0) Then Exit;
+        Emb := Obj;
+        If PropName = 'DocumentPath' Then Emb.DocumentPath := Value
+        Else If PropName = 'RowCount' Then Emb.RowCount := N
+        Else If PropName = 'ColCount' Then Emb.ColCount := N
+        Else If PropName = 'RowSpacing' Then Emb.RowSpacing := MilsToCoordF(F)
+        Else Emb.ColSpacing := MilsToCoordF(F);
+    End
+    Else If Owner = 9 Then
     Begin
         If PropName = 'IsPreRoute' Then Obj.IsPreRoute := B
         Else Obj.UserRouted := B;
@@ -651,6 +816,7 @@ Var
     Arc   : IPCB_Arc;
     Fill  : IPCB_Fill;
     Body  : IPCB_ComponentBody;
+    Emb   : IPCB_EmbeddedBoard;
 Begin
     Result := 0;
     Found := False;
@@ -703,6 +869,13 @@ Begin
         Begin
             Fill := Obj;
             If WantY Then Result := Fill.Y1Location Else Result := Fill.X1Location;
+            Found := True;
+        End
+        { The members PCB_PlaceEmbeddedBoard writes the array place to. }
+        Else If Oid = eEmbeddedBoardObject Then
+        Begin
+            Emb := Obj;
+            If WantY Then Result := Emb.YLocation Else Result := Emb.XLocation;
             Found := True;
         End;
     Except
@@ -839,6 +1012,40 @@ Begin
     Else Exit;
     AsPrim.SetState_Cache := Cache;
     Result := True;
+End;
+
+{ A rule-driven via drops tenting writes on AD 26.11 (see PCB_SetViaTenting); }
+{ switch its mask cache to manual first so the flag sticks.                   }
+Procedure PCBManualMask(Via : IPCB_Via);
+Var
+    AsPad  : IPCB_Pad;
+    AsPrim : IPCB_Primitive;
+    Cache  : TPadCache;
+Begin
+    AsPad := Via;
+    AsPrim := AsPad;
+    Cache := AsPrim.GetState_Cache;
+    If Cache.SolderMaskExpansionValid <> eCacheManual Then
+    Begin
+        Cache.SolderMaskExpansionValid := eCacheManual;
+        AsPrim.SetState_Cache := Cache;
+    End;
+End;
+
+Function PCBTentOk(Via : IPCB_Via; IsTop : Boolean; Value : String) : Boolean;
+Var
+    Low : String;
+    Want : Boolean;
+Begin
+    Low := LowerCase(Value);
+    If (Low <> 'true') And (Low <> 'false') And (Low <> '1') And (Low <> '0') Then
+    Begin
+        Result := False;
+        Exit;
+    End;
+    Want := StrToBool(Value);
+    If IsTop Then Result := (Via.IsTenting_Top = Want)
+    Else Result := (Via.IsTenting_Bottom = Want);
 End;
 
 { The four testpoint flags (fabrication / assembly x top / bottom) on a via  }
@@ -1221,6 +1428,42 @@ Begin
     Else Result := '';
 End;
 
+{ THE TURN AND MIRROR OF AN EMBEDDED BOARD ARRAY, each in its own routine. }
+{ Rotation was never read or written on an array before #503, and a member }
+{ the script engine does not know halts the polling loop where no Try      }
+{ catches it: kept apart, only a call that asks for the array rotation    }
+{ can reach it. MirrorFlag is the member PCB_PlaceEmbeddedBoard writes.    }
+Function EmbeddedBoardRotation(Obj : IPCB_Primitive) : String;
+Var
+    Emb : IPCB_EmbeddedBoard;
+Begin
+    Emb := Obj;
+    Result := FloatToJsonStr(Emb.Rotation);
+End;
+
+Function EmbeddedBoardMirror(Obj : IPCB_Primitive) : String;
+Var
+    Emb : IPCB_EmbeddedBoard;
+Begin
+    Emb := Obj;
+    Result := BoolToJsonStr(Emb.MirrorFlag);
+End;
+
+{ The array rotation: 0, 90, 180 or 270 (Altium turns an array in steps  }
+{ of 90 only). False, and nothing written, for any other value.          }
+Function SetEmbeddedBoardRotation(Obj : IPCB_Primitive; Value : String) : Boolean;
+Var
+    Emb : IPCB_EmbeddedBoard;
+    A : Integer;
+Begin
+    Result := False;
+    If Not IsQuarterTurn(Value) Then Exit;
+    A := Round(StrToFloatDef(Value, 0));
+    Emb := Obj;
+    Emb.Rotation := A;
+    Result := True;
+End;
+
 Function GetPCBProperty(Obj : IPCB_Primitive; PropName : String) : String;
 Var
     Track : IPCB_Track;
@@ -1235,7 +1478,7 @@ Var
     Conn  : IPCB_Connection;
     Oid   : Integer;
     PosVal : Integer;
-    PosFound : Boolean;
+    PosFound, FreeFlag : Boolean;
 Begin
     Result := '';
     Try
@@ -1264,11 +1507,20 @@ Begin
         Else If PropName = 'DetailString' Then Result := Obj.GetState_DetailString
         Else If PropName = 'DRCError' Then Result := BoolToJsonStr(Obj.DRCError)
         Else If PropName = 'UniqueID' Then Result := Obj.UniqueID
+        Else If PropName = 'UniqueId' Then Result := Obj.UniqueID
         Else If PropName = 'IsElectricalPrim' Then Result := BoolToJsonStr(Obj.IsElectricalPrim)
         Else If PropName = 'Selected'   Then Result := BoolToJsonStr(Obj.Selected)
         { Hidden from view (a component's designator or comment switched  }
         { off, say); read only.                                           }
         Else If PropName = 'IsHidden'   Then Result := BoolToJsonStr(Obj.IsHidden)
+        { Owned by no placed part or other group object, by Altium's own     }
+        { test (an IPCB_Primitive member, so any board object answers it);  }
+        { read only.                                                         }
+        Else If PropName = 'IsFreePrimitive' Then
+        Begin
+            FreeFlag := Obj.IsFreePrimitive;
+            Result := BoolToJsonStr(FreeFlag);
+        End
         { 'Net.Name' is accepted as well as 'Net'. Designator.Text and
           Comment.Text are already accepted alongside their bare forms,
           so a caller who used one of those infers a dotted rule that
@@ -1392,6 +1644,10 @@ Begin
         Else If (PropName = 'SizeTop') Or (PropName = 'SizeMid') Or
                 (PropName = 'SizeBottom') Then
             Result := PCBGetStack(Obj, PropName)
+        { A fill's or a region's solder and paste mask, by ObjectId first: }
+        { the same names on a pad or a via take the routes below.          }
+        Else If FillMaskOwner(Oid) And FillMaskProperty(PropName) Then
+            Result := FillMaskRead(Obj, PropName)
         Else If (PropName = 'SolderMaskExpansion') Or
                 (PropName = 'SolderMaskBottomExpansion') Or
                 (PropName = 'SolderMaskSeparate') Or
@@ -1514,11 +1770,18 @@ Begin
         Begin
             If Oid = eComponentObject Then Begin Comp := Obj; Result := FloatToJsonStr(Comp.Rotation); End
             Else If Oid = ePadObject Then Begin Pad := Obj; Result := FloatToJsonStr(Pad.Rotation); End
-            Else If Oid = eTextObject Then Begin Txt := Obj; Result := FloatToJsonStr(Txt.Rotation); End;
+            Else If Oid = eTextObject Then Begin Txt := Obj; Result := FloatToJsonStr(Txt.Rotation); End
+            Else If Oid = eEmbeddedBoardObject Then Result := EmbeddedBoardRotation(Obj);
         End
         Else If PropName = 'Pattern' Then
         Begin
             If Oid = eComponentObject Then Begin Comp := Obj; Result := Comp.Pattern; End;
+        End
+        { A placed component's Component Type (Standard, Graphical ...) by }
+        { the name obj_modify takes (ComponentKindName).                   }
+        Else If PropName = 'ComponentKind' Then
+        Begin
+            If Oid = eComponentObject Then Begin Comp := Obj; Result := ComponentKindName(Comp.ComponentKind); End;
         End
         Else If PropName = 'SourceDesignator' Then
         Begin
@@ -1611,7 +1874,8 @@ Begin
         End
         Else If PropName = 'MirrorFlag' Then
         Begin
-            If Oid = eTextObject Then Begin Txt := Obj; Result := BoolToJsonStr(Txt.MirrorFlag); End;
+            If Oid = eTextObject Then Begin Txt := Obj; Result := BoolToJsonStr(Txt.MirrorFlag); End
+            Else If Oid = eEmbeddedBoardObject Then Result := EmbeddedBoardMirror(Obj);
         End
         { WRITABLE AND UNREADABLE IS THE SAME BUG IN THE OTHER DIRECTION.
           These three were added to the writer and not to this reader, so
@@ -1756,11 +2020,13 @@ Begin
         (PropName = 'SizeTop') Or (PropName = 'SizeMid') Or
         (PropName = 'SizeBottom') Or (PropName = 'SolderMaskExpansion') Or
         (PropName = 'SolderMaskBottomExpansion') Or
+        (PropName = 'PasteMaskExpansion') Or
         (PropName = 'BoundsLeft') Or (PropName = 'BoundsBottom') Or
         (PropName = 'BoundsRight') Or (PropName = 'BoundsTop') Or
         (PropName = 'Grid') Or (PropName = 'TrackSize') Or
         (PropName = 'MinTrack') Or (PropName = 'ArcApproximation') Or
-        (PropName = 'NeckWidthThreshold');
+        (PropName = 'NeckWidthThreshold') Or
+        (PropName = 'RowSpacing') Or (PropName = 'ColSpacing');
 End;
 
 { A text's height or stroke width, inside the modify bracket Altium wants: }
@@ -1896,6 +2162,13 @@ Begin
         Begin
             Matched := True;
         End
+        { A fill's or a region's solder and paste mask, by ObjectId first   }
+        { (see FillMaskWrite: the mode before the value, a value switching   }
+        { the mode to manual, every write read back).                        }
+        Else If FillMaskOwner(Oid) And FillMaskProperty(PropName) Then
+        Begin
+            If FillMaskWrite(Obj, PropName, Value) < 0 Then Refused := True;
+        End
         Else If (PropName = 'X') Or (PropName = 'Y') Then
         Begin
             { Moved as a DELTA off wherever the primitive currently is, so   }
@@ -1923,6 +2196,13 @@ Begin
         Else If PropName = 'Selected' Then Obj.Selected := StrToBool(Value)
         { Read only: a designator or comment is shown with NameOn / CommentOn. }
         Else If PropName = 'IsHidden' Then
+        Begin
+            NotePropertyDiag('failed', PropName);
+            Result := -1;
+            Exit;
+        End
+        { Read only: what owns an object is not a flag to set. }
+        Else If PropName = 'IsFreePrimitive' Then
         Begin
             NotePropertyDiag('failed', PropName);
             Result := -1;
@@ -1988,6 +2268,23 @@ Begin
             If Oid = eArcObject Then Begin Arc := Obj; Arc.EndAngle := StrToFloatDef(Value, 0); End
             Else Matched := False;
         End
+        { A placed component's Component Type by name (ComponentKindOf), as }
+        { Graphical keeps a board-only part out of the BOM and pick-and-    }
+        { place. Read back; an unknown name is refused, writing nothing.    }
+        Else If PropName = 'ComponentKind' Then
+        Begin
+            If Oid = eComponentObject Then
+            Begin
+                Comp := Obj;
+                If ComponentKindOf(Value) < 0 Then Refused := True
+                Else
+                Begin
+                    Comp.ComponentKind := ComponentKindOf(Value);
+                    If Comp.ComponentKind <> ComponentKindOf(Value) Then Refused := True;
+                End;
+            End
+            Else Matched := False;
+        End
         Else If PropName = 'Rotation' Then
         Begin
             If Oid = eComponentObject Then Begin Comp := Obj; Comp.Rotation := StrToFloatDef(Value, 0); End
@@ -2007,6 +2304,11 @@ Begin
                 Txt := Obj;
                 Txt.Rotation := StrToFloatDef(Value, 0);
                 Txt.MoveByXY(0, 0);
+            End
+            { An array turns in steps of 90 only; any other angle is refused. }
+            Else If Oid = eEmbeddedBoardObject Then
+            Begin
+                If Not SetEmbeddedBoardRotation(Obj, Value) Then Refused := True;
             End
             Else Matched := False;
         End
@@ -2116,13 +2418,15 @@ Begin
         { then relink -- the order is the caller's, in one set string.       }
         Else If PropName = 'IsTenting_Top' Then
         Begin
-            If Oid = eViaObject Then Begin Via := Obj; Via.IsTenting_Top := StrToBool(Value); End
-            Else Matched := False;
+            If Oid = eViaObject Then Begin Via := Obj; PCBManualMask(Via);
+                Via.IsTenting_Top := StrToBool(Value); Refused := Not PCBTentOk(Via, True, Value);
+            End Else Matched := False;
         End
         Else If PropName = 'IsTenting_Bottom' Then
         Begin
-            If Oid = eViaObject Then Begin Via := Obj; Via.IsTenting_Bottom := StrToBool(Value); End
-            Else Matched := False;
+            If Oid = eViaObject Then Begin Via := Obj; PCBManualMask(Via);
+                Via.IsTenting_Bottom := StrToBool(Value); Refused := Not PCBTentOk(Via, False, Value);
+            End Else Matched := False;
         End
         Else If (PropName = 'Mode') Or (PropName = 'SizeTop') Or
                 (PropName = 'SizeMid') Or (PropName = 'SizeBottom') Then
@@ -2390,13 +2694,21 @@ Begin
     Result := FilterNumbersEqual(Actual, Expected);
 End;
 
-Function MatchesFilterPCB(Obj : IPCB_Primitive; FilterStr : String) : Boolean;
+{ A filter split once for a whole walk. Six strings a condition, in Conds:  }
+{   0 the property to read, 1 the operator, 2 the value asked for,          }
+{   3 the name as the filter gives it, which differs from 0 for a layer set }
+{     (Layer.In=A;B, Layer1.In, Layer2.In: the layers a Layer~pattern stood }
+{     for, put there by CanonicalLayerFilter),                              }
+{   4 the last value read, 5 its answer: '1', '0', or '' before the first.  }
+{ A condition that is not Name=Value has no operator and matches nothing    }
+{ (see FilterProblem): skipped, it matched every object.                    }
+Function SplitFilterPCB(FilterStr : String; Conds : TStringList) : Integer;
 Var
-    Remaining, Condition, PropName, Expected, Actual, Op : String;
+    Remaining, Condition, PropName, Op, Blank : String;
     PipePos, EqPos : Integer;
 Begin
-    Result := True;
-    If FilterStr = '' Then Exit;
+    Result := 0;
+    Blank := '';
     Remaining := FilterStr;
     While Remaining <> '' Do
     Begin
@@ -2407,32 +2719,59 @@ Begin
             Remaining := Copy(Remaining, PipePos + 1, Length(Remaining));
         End
         Else Begin Condition := Remaining; Remaining := ''; End;
-        { A condition that is not Name=Value matches nothing (see
-          FilterProblem): skipped, it matched every object. }
         If Trim(Condition) = '' Then Continue;
         EqPos := FilterOpPos(Condition);
         Op := FilterOpText(Condition);
-        If (EqPos < 2) Or (Op = '') Then Begin Result := False; Exit; End;
+        If (EqPos < 2) Or (Op = '') Then
+        Begin
+            EqPos := 1;
+            Op := '';
+        End;
         PropName := Copy(Condition, 1, EqPos - 1);
-        Expected := Copy(Condition, EqPos + Length(Op), Length(Condition));
-        { Layer.In=A;B (Layer1.In, Layer2.In): the set of layers a       }
-        { Layer~pattern stood for, put there by CanonicalLayerFilter.    }
         If (PropName = 'Layer.In') Or (PropName = 'Layer1.In')
             Or (PropName = 'Layer2.In') Then
+            Conds.Add(Copy(PropName, 1, Length(PropName) - 3))
+        Else
+            Conds.Add(PropName);
+        Conds.Add(Op);
+        Conds.Add(Copy(Condition, EqPos + Length(Op), Length(Condition)));
+        Conds.Add(PropName);
+        Conds.Add(Blank);
+        Conds.Add(Blank);
+        Result := Result + 1;
+    End;
+End;
+
+{ Whether an object meets every condition SplitFilterPCB split. The answer  }
+{ depends on the value read and nothing else, so a value equal to the one   }
+{ before it (a board has a few track widths, not one a track) takes that    }
+{ one's answer instead of being compared again.                             }
+Function MatchesSplitPCB(Obj : IPCB_Primitive; Conds : TStringList) : Boolean;
+Var
+    Actual, Op, Expected : String;
+    At : Integer;
+    Equal : Boolean;
+Begin
+    Result := True;
+    At := 0;
+    While At < Conds.Count Do
+    Begin
+        Op := Conds[At + 1];
+        If Op = '' Then Begin Result := False; Exit; End;
+        Actual := GetPCBProperty(Obj, Conds[At]);
+        If (Conds[At + 5] = '') Or (Conds[At + 4] <> Actual) Then
         Begin
-            Actual := GetPCBProperty(Obj, Copy(PropName, 1, Length(PropName) - 3));
-            If FilterOpHolds(Op, Actual, Expected,
-                    Pos(';' + Actual + ';', ';' + Expected + ';') > 0) Then Continue;
-            Result := False;
-            Exit;
+            Expected := Conds[At + 2];
+            If Conds[At + 3] <> Conds[At] Then
+                Equal := Pos(';' + Actual + ';', ';' + Expected + ';') > 0
+            Else
+                Equal := FilterValueMatchesPCB(Conds[At], Actual, Expected);
+            Conds[At + 4] := Actual;
+            If FilterOpHolds(Op, Actual, Expected, Equal) Then Conds[At + 5] := '1'
+            Else Conds[At + 5] := '0';
         End;
-        Actual := GetPCBProperty(Obj, PropName);
-        If Not FilterOpHolds(Op, Actual, Expected,
-                FilterValueMatchesPCB(PropName, Actual, Expected)) Then
-        Begin
-            Result := False;
-            Exit;
-        End;
+        If Conds[At + 5] = '0' Then Begin Result := False; Exit; End;
+        At := At + 6;
     End;
 End;
 
@@ -2576,7 +2915,7 @@ Begin
         (PropName = 'ObjectId') Or (PropName = 'X') Or (PropName = 'Y') Or
         (PropName = 'Layer') Or (PropName = 'Descriptor') Or
         (PropName = 'DetailString') Or (PropName = 'DRCError') Or
-        (PropName = 'UniqueID') Or (PropName = 'IsElectricalPrim') Or
+        (PropName = 'UniqueID') Or (PropName = 'UniqueId') Or (PropName = 'IsElectricalPrim') Or
         (PropName = 'Selected') Or (PropName = 'IsHidden') Or (PropName = 'Net') Or
         (PropName = 'Net.Name') Or (PropName = 'X1') Or (PropName = 'Y1') Or
         (PropName = 'X2') Or (PropName = 'Y2') Or (PropName = 'Width') Or
@@ -2586,7 +2925,7 @@ Begin
         (PropName = 'Size') Or (PropName = 'TopShape') Or
         (PropName = 'TopXSize') Or (PropName = 'TopYSize') Or
         (PropName = 'Rotation') Or (PropName = 'Name') Or
-        (PropName = 'Text') Or (PropName = 'Pattern') Or
+        (PropName = 'Text') Or (PropName = 'Pattern') Or (PropName = 'ComponentKind') Or
         (PropName = 'Designator') Or (PropName = 'Designator.Text') Or
         (PropName = 'Comment') Or (PropName = 'Comment.Text') Or
         (PropName = 'SourceDesignator') Or
@@ -2621,6 +2960,8 @@ Begin
         (PropName = 'SolderMaskBottomExpansion') Or
         (PropName = 'SolderMaskSeparate') Or (PropName = 'SolderMaskManual') Or
         (PropName = 'SolderMaskFromHoleEdge') Or
+        (PropName = 'PasteMaskExpansion') Or (PropName = 'IsFreePrimitive') Or
+        (PropName = 'PasteMaskEnabled') Or
         (PropName = 'IsTenting_Top') Or (PropName = 'IsTenting_Bottom') Or
         (PropName = 'IsTestpoint_Top') Or (PropName = 'IsTestpoint_Bottom') Or
         (PropName = 'IsAssyTestpoint_Top') Or
@@ -2675,7 +3016,7 @@ End;
 Function KnownPCBPropertyList(Dummy : Integer) : String;
 Begin
     Result := 'ObjectId, X, Y, Layer, Descriptor, DetailString, DRCError, '
-        + 'UniqueID, IsElectricalPrim, Selected, IsHidden, Net, X1, Y1, '
+        + 'UniqueID, UniqueId, IsElectricalPrim, Selected, IsHidden, Net, X1, Y1, '
         + 'X2, Y2, Width, Radius, StartAngle, EndAngle, XCenter, YCenter, '
         + 'HoleSize, Size, TopShape, TopXSize, TopYSize, Rotation, Name, '
         + 'Text, Pattern, Designator, Comment, SourceDesignator, '
@@ -2695,6 +3036,7 @@ Begin
         + 'SizeTop, SizeMid, SizeBottom, SolderMaskExpansion, '
         + 'SolderMaskBottomExpansion, SolderMaskSeparate, SolderMaskManual, '
         + 'SolderMaskFromHoleEdge, IsTenting_Top, IsTenting_Bottom, '
+        + 'PasteMaskExpansion, PasteMaskEnabled, IsFreePrimitive, '
         + 'IsTestpoint_Top, IsTestpoint_Bottom, IsAssyTestpoint_Top, '
         + 'IsAssyTestpoint_Bottom, BoundsLeft, BoundsBottom, BoundsRight, '
         + 'BoundsTop, UnionIndex, Identifier, Grid, TrackSize, MinTrack, '
@@ -2721,8 +3063,8 @@ Begin
         + 'GroupNum, SwappedPadName, OwnerPart_ID, OverrideColor, Texture, '
         + 'TextureRotation, IsPreRoute, UserRouted, PasteMaskExpansionMode, '
         + 'SolderMaskExpansionMode, PasteMaskUsePercent, PasteMaskPercent, '
-        + 'PasteMaskEnabled, DrillType, IsVirtualPin, FlippedOnLayer, '
-        + 'BorderSpaceType';
+        + 'PasteMaskEnabled, DrillType, IsVirtualPin, RemovedPadLayers, FlippedOnLayer, ComponentKind, '
+        + 'BorderSpaceType, DocumentPath, RowCount, ColCount, RowSpacing, ColSpacing';
 End;
 
 Function BuildObjectJsonPCB(Obj : IPCB_Primitive; PropsStr : String) : String;
@@ -2750,7 +3092,7 @@ End;
 
 { Parse exactly the assignment keys consumed by ApplySetPropertiesPCB.
   A property's VALUE may contain an advanced member name; it is not a request. }
-Function UnsupportedPCBMaskAssignment(SetStr : String) : String;
+Function UnsupportedPCBMaskAssignment(SetStr : String; NoFillMask : Boolean) : String;
 Var
     Remaining, Assignment, PropName : String;
     PipePos, EqPos : Integer;
@@ -2766,7 +3108,7 @@ Begin
         EqPos := Pos('=', Assignment);
         If EqPos = 0 Then Continue;
         PropName := Copy(Assignment, 1, EqPos - 1);
-        If UnsupportedPasteMaskProperty(PropName) Then
+        If UnsupportedPasteMaskProperty(PropName) Or (NoFillMask And FillMaskProperty(PropName)) Then
         Begin
             Result := PropName;
             Exit;
@@ -2781,32 +3123,61 @@ Begin
     End;
 End;
 
+{ ON A FILL OR A REGION THE MASK MODES GO IN FIRST. Pass 1 writes only the }
+{ SolderMaskExpansionMode / PasteMaskExpansionMode assignments, pass 2     }
+{ everything else in the order given, so a value given before its mode is  }
+{ still written in manual mode. A value whose mask the same set string     }
+{ puts in another mode is refused (FillMaskValueContradicted). Every other }
+{ object takes one pass, in the caller's order, as before.                 }
 Procedure ApplySetPropertiesPCB(Obj : IPCB_Primitive; SetStr : String);
 Var
     Remaining, Assignment, PropName, PropValue : String;
-    PipePos, EqPos : Integer;
+    SolderModeAsked, PasteModeAsked : String;
+    PipePos, EqPos, Pass, Passes : Integer;
+    ModesFirst, IsMode : Boolean;
 Begin
-    Remaining := SetStr;
-    While Remaining <> '' Do
+    ModesFirst := FillMaskOwner(Obj.ObjectId);
+    If ModesFirst Then Passes := 2 Else Passes := 1;
+    SolderModeAsked := '';
+    PasteModeAsked := '';
+    For Pass := 1 To Passes Do
     Begin
-        PipePos := Pos('|', Remaining);
-        If PipePos > 0 Then
-        Begin Assignment := Copy(Remaining, 1, PipePos - 1); Remaining := Copy(Remaining, PipePos + 1, Length(Remaining)); End
-        Else Begin Assignment := Remaining; Remaining := ''; End;
-        EqPos := Pos('=', Assignment);
-        If EqPos = 0 Then Continue;
-        PropName := Copy(Assignment, 1, EqPos - 1);
-        PropValue := Copy(Assignment, EqPos + 1, Length(Assignment));
-        SetPCBProperty(Obj, PropName, PropValue);
-        { A lone SolderMaskExpansion is for both sides (issue #61): it is  }
-        { the top value once the sides are separate, so on such a via or   }
-        { pad the old bottom would stay behind. As set_pad_properties does, }
-        { the bottom follows unless the same set string gives it a value.  }
-        If (PropName = 'SolderMaskExpansion') And IsFloatStr(PropValue)
-            And (Pos('SolderMaskBottomExpansion=', SetStr) = 0) Then
+        Remaining := SetStr;
+        While Remaining <> '' Do
         Begin
-            If PadAdvancedMaskSupported(0) Then
-                Try PCBSetMask(Obj, 'SolderMaskBottomExpansion', PropValue); Except End;
+            PipePos := Pos('|', Remaining);
+            If PipePos > 0 Then
+            Begin Assignment := Copy(Remaining, 1, PipePos - 1); Remaining := Copy(Remaining, PipePos + 1, Length(Remaining)); End
+            Else Begin Assignment := Remaining; Remaining := ''; End;
+            EqPos := Pos('=', Assignment);
+            If EqPos = 0 Then Continue;
+            PropName := Copy(Assignment, 1, EqPos - 1);
+            PropValue := Copy(Assignment, EqPos + 1, Length(Assignment));
+            If ModesFirst Then
+            Begin
+                IsMode := (PropName = 'SolderMaskExpansionMode') Or
+                    (PropName = 'PasteMaskExpansionMode');
+                If (Pass = 1) And (Not IsMode) Then Continue;
+                If (Pass = 2) And IsMode Then Continue;
+                If PropName = 'SolderMaskExpansionMode' Then SolderModeAsked := PropValue;
+                If PropName = 'PasteMaskExpansionMode' Then PasteModeAsked := PropValue;
+                If FillMaskValueContradicted(PropName, SolderModeAsked, PasteModeAsked) Then
+                Begin
+                    NotePropertyDiag('failed', PropName);
+                    Continue;
+                End;
+            End;
+            SetPCBProperty(Obj, PropName, PropValue);
+            { A lone SolderMaskExpansion is for both sides (issue #61): it is  }
+            { the top value once the sides are separate, so on such a via or   }
+            { pad the old bottom would stay behind. As set_pad_properties does, }
+            { the bottom follows unless the same set string gives it a value.  }
+            If (PropName = 'SolderMaskExpansion') And IsFloatStr(PropValue)
+                And (Pos('SolderMaskBottomExpansion=', SetStr) = 0) Then
+            Begin
+                If PadAdvancedMaskSupported(0) Then
+                    Try PCBSetMask(Obj, 'SolderMaskBottomExpansion', PropValue); Except End;
+            End;
         End;
     End;
 End;
@@ -2825,7 +3196,7 @@ End;
 { filter would match nothing outside it anyway. InComponent=false is NOT   }
 { narrowed: eProcessFree also leaves out the copper a polygon pour owns    }
 { (MEASURED: 654 of 794 free regions handed out, none of a pour's).        }
-{ MatchesFilterPCB still checks every object the narrowed walk hands out,  }
+{ MatchesSplitPCB still checks every object the narrowed walk hands out,   }
 { so a narrowing can only drop what the filter would reject. Anything else }
 { (another operator, a name that does not resolve) walks as before.        }
 { A Layer.In=A;B (a Layer~pattern, CanonicalLayerFilter) narrows to the    }
@@ -2945,12 +3316,12 @@ End;
 
 { One object into the matches, once: the net route meets a poured track both }
 { in its net and in its pour. Seen is sorted, so the check is a binary search. }
-Procedure PCBKeepMatch(Obj : IPCB_Primitive; FilterStr : String;
+Procedure PCBKeepMatch(Obj : IPCB_Primitive; Conds : TStringList;
     Matches : TInterfaceList; Seen : TStringList);
 Var
     Key : String;
 Begin
-    If Not MatchesFilterPCB(Obj, FilterStr) Then Exit;
+    If Not MatchesSplitPCB(Obj, Conds) Then Exit;
     Key := IntToStr(Obj.I_ObjectAddress);
     If Seen.IndexOf(Key) >= 0 Then Exit;
     Seen.Add(Key);
@@ -2972,7 +3343,7 @@ End;
 {                     index does not always hold an object by the box its     }
 {                     getters print, so a search that hands out no match      }
 {                     goes on to the walk;                                    }
-{ else the board walk, narrowed by Layer= (NarrowPCBWalk). MatchesFilterPCB   }
+{ else the board walk, narrowed by Layer= (NarrowPCBWalk). MatchesSplitPCB   }
 { still decides every object any route hands out.                             }
 { Every route sees layers by their internal names: a user name in a Layer   }
 { condition is resolved once here, not per object (CanonicalLayerFilter). A }
@@ -2988,7 +3359,7 @@ Var
     Owner : IPCB_Polygon;
     Net : IPCB_Net;
     Comp : IPCB_Component;
-    Seen : TStringList;
+    Seen, Conds : TStringList;
     Wanted, Value, BadLayer : String;
     HasX, HasY, IsPrimitive : Boolean;
     X, Y, Lo, Hi, Margin : TCoord;
@@ -2996,8 +3367,10 @@ Var
 Begin
     FilterStr := CanonicalLayerFilter(Board, FilterStr, BadLayer);
     Seen := TStringList.Create;
+    Conds := TStringList.Create;
     Try
         Seen.Sorted := True;
+        SplitFilterPCB(FilterStr, Conds);
         IsPrimitive := (ObjTypeInt = eTrackObject) Or (ObjTypeInt = eArcObject)
             Or (ObjTypeInt = eViaObject) Or (ObjTypeInt = ePadObject)
             Or (ObjTypeInt = eFillObject) Or (ObjTypeInt = eRegionObject)
@@ -3023,7 +3396,7 @@ Begin
                             Obj := Group.FirstPCBObject;
                             While (Obj <> Nil) And PCBStillCollecting(Matches, Limit) Do
                             Begin
-                                PCBKeepMatch(Obj, FilterStr, Matches, Seen);
+                                PCBKeepMatch(Obj, Conds, Matches, Seen);
                                 Obj := Group.NextPCBObject;
                             End;
                         Finally
@@ -3054,7 +3427,7 @@ Begin
                             Obj := Group.FirstPCBObject;
                             While (Obj <> Nil) And PCBStillCollecting(Matches, Limit) Do
                             Begin
-                                PCBKeepMatch(Obj, FilterStr, Matches, Seen);
+                                PCBKeepMatch(Obj, Conds, Matches, Seen);
                                 Obj := Group.NextPCBObject;
                             End;
                         Finally
@@ -3091,7 +3464,7 @@ Begin
                             Obj := Group.FirstPCBObject;
                             While (Obj <> Nil) And PCBStillCollecting(Matches, Limit) Do
                             Begin
-                                PCBKeepMatch(Obj, FilterStr, Matches, Seen);
+                                PCBKeepMatch(Obj, Conds, Matches, Seen);
                                 Obj := Group.NextPCBObject;
                             End;
                         Finally
@@ -3151,7 +3524,7 @@ Begin
                 Obj := Spatial.FirstPCBObject;
                 While (Obj <> Nil) And PCBStillCollecting(Matches, Limit) Do
                 Begin
-                    PCBKeepMatch(Obj, FilterStr, Matches, Seen);
+                    PCBKeepMatch(Obj, Conds, Matches, Seen);
                     Obj := Spatial.NextPCBObject;
                 End;
             Finally
@@ -3175,7 +3548,7 @@ Begin
             Obj := Iterator.FirstPCBObject;
             While (Obj <> Nil) And PCBStillCollecting(Matches, Limit) Do
             Begin
-                If MatchesFilterPCB(Obj, FilterStr) Then Matches.Add(Obj);
+                If MatchesSplitPCB(Obj, Conds) Then Matches.Add(Obj);
                 Obj := Iterator.NextPCBObject;
             End;
         Finally
@@ -3183,6 +3556,7 @@ Begin
         End;
     Finally
         Seen.Free;
+        Conds.Free;
     End;
 End;
 
@@ -3192,7 +3566,7 @@ Function ProcessPCBBoardObjects(Board : IPCB_Board; ObjTypeInt : Integer;
     Var IndexJson : String) : String;
 Var
     Obj, FoundObj : IPCB_Primitive;
-    ObjJson : String;
+    ObjJson, Block : String;
     First, Removed : Boolean;
     I, Remaining, Held, Reindexed, LeftStale, IndexBefore : Integer;
     Victims : TInterfaceList;
@@ -3218,7 +3592,7 @@ Begin
     { a successful save while SchLib documents beside them saved normally,     }
     { and the authored footprints existed only in memory.                      }
     {                                                                          }
-    { The loop body calls MatchesFilterPCB, BuildObjectJsonPCB and             }
+    { The loop body calls MatchesSplitPCB, BuildObjectJsonPCB and             }
     { ApplySetPropertiesPCB, all of which touch caller-supplied property names }
     { on arbitrary primitives, so raising is an ordinary outcome here rather   }
     { than a remote possibility. AltiumScriptCentral ships a whole recovery    }
@@ -3318,20 +3692,67 @@ Begin
     If Limit > 0 Then Remaining := Limit - TotalMatched;
     Victims := TInterfaceList.Create;
     CollectPCBMatches(Board, ObjTypeInt, FilterStr, Remaining, Victims);
+    { An append copies the whole string, so the reply grows a block at a    }
+    { time, not an object at a time.                                        }
+    Block := '';
     For I := 0 To Victims.Count - 1 Do
     Begin
         Obj := Victims.Items[I];
         ObjJson := BuildObjectJsonPCB(Obj, PropsStr);
-        If Not First Then Result := Result + ',';
+        If Not First Then Block := Block + ',';
         First := False;
-        Result := Result + ObjJson;
+        Block := Block + ObjJson;
         Inc(TotalMatched);
+        If Length(Block) > 20000 Then
+        Begin
+            Result := Result + Block;
+            Block := '';
+        End;
     End;
+    Result := Result + Block;
 End;
 
 { The first Layer= assignment in a set string this board cannot resolve, or    }
 { '' when every one of them resolves. Checked before the iteration starts so   }
 { a bad name costs nothing rather than relocating half the matched objects.    }
+
+{ First read-only PCB property assigned in SetStr, or '' when none.         }
+{ Used by BatchModifyPreflight so read-only writes like Poured=true fail    }
+{ before earlier batch operations mutate the board.                         }
+Function ReadOnlyPCBPropertyInSet(SetStr : String) : String;
+Var
+    Remaining, Assignment, PropName : String;
+    PipePos, EqPos : Integer;
+Begin
+    Result := '';
+    Remaining := SetStr;
+    While Remaining <> '' Do
+    Begin
+        PipePos := Pos('|', Remaining);
+        If PipePos > 0 Then
+        Begin Assignment := Copy(Remaining, 1, PipePos - 1); Remaining := Copy(Remaining, PipePos + 1, Length(Remaining)); End
+        Else Begin Assignment := Remaining; Remaining := ''; End;
+        EqPos := Pos('=', Assignment);
+        If EqPos <= 1 Then Continue;
+        PropName := Trim(Copy(Assignment, 1, EqPos - 1));
+        If (PropName = 'Poured') Or (PropName = 'PourIndex') Or
+           (PropName = 'ObjectId') Or (PropName = 'Descriptor') Or
+           (PropName = 'DetailString') Or (PropName = 'DRCError') Or
+           (PropName = 'UniqueID') Or (PropName = 'UniqueId') Or
+           (PropName = 'IsElectricalPrim') Or (PropName = 'InComponent') Or
+           (PropName = 'Component') Or (PropName = 'InPolygon') Or
+           (PropName = 'IsRedundant') Or (PropName = 'TopShapeName') Or
+           (PropName = 'IsTestpoint_Top') Or (PropName = 'IsTestpoint_Bottom') Or
+           (PropName = 'IsAssyTestpoint_Top') Or (PropName = 'IsAssyTestpoint_Bottom') Or
+           (PropName = 'BoundsLeft') Or (PropName = 'BoundsBottom') Or
+           (PropName = 'BoundsRight') Or (PropName = 'BoundsTop') Or
+           (PropName = 'Identifier') Then
+        Begin
+            Result := PropName;
+            Exit;
+        End;
+    End;
+End;
 
 Function UnresolvedLayerAssignment(Board : IPCB_Board; SetStr : String) : String;
 Var
@@ -3435,6 +3856,117 @@ Begin
     T := Round(MaxY);
 End;
 
+{ Whether the board uses Advanced rigid-flex mode. There the board keeps   }
+{ every bend line in one list of its own, and Altium empties the regions'   }
+{ lists whenever it brings them up to date (measured on AD 26.11: Board    }
+{ Planning Mode's bend line command did so, keeping the board's list).     }
+Function FlexAdvanced(Board : IPCB_Board) : Boolean;
+Begin
+    Result := False;
+    Try Result := Board.GetState_RigidFlexAdvanced; Except Result := False; End;
+End;
+
+{ The board's own bend lines, seven entries each in L: from x, from y, to }
+{ x, to y, fold index, radius, angle in thousandths of a degree.          }
+Procedure FlexSaveBends(Board : IPCB_Board; L : TStringList);
+Var
+    Outline : IPCB_BoardOutline;
+    BL : IPCB_BendingLine;
+    I : Integer;
+    P, Q : TPoint;
+Begin
+    Outline := Board.BoardOutline;
+    For I := 0 To Outline.GetState_BendingLinesCount - 1 Do
+    Begin
+        BL := Outline.GetState_BendingLine(I);
+        P := BL.FromPoint;
+        Q := BL.ToPoint;
+        L.Add(IntToStr(P.X));
+        L.Add(IntToStr(P.Y));
+        L.Add(IntToStr(Q.X));
+        L.Add(IntToStr(Q.Y));
+        L.Add(IntToStr(BL.FoldIndex));
+        L.Add(IntToStr(BL.Radius));
+        L.Add(IntToStr(Round(BL.Angle * 1000)));
+    End;
+End;
+
+{ Whether the board's own list holds a bend line from P to Q. }
+Function FlexHasBend(Board : IPCB_Board; P : TPoint; Q : TPoint) : Boolean;
+Var
+    Outline : IPCB_BoardOutline;
+    BL : IPCB_BendingLine;
+    I : Integer;
+    A, B : TPoint;
+Begin
+    Result := False;
+    Outline := Board.BoardOutline;
+    For I := 0 To Outline.GetState_BendingLinesCount - 1 Do
+    Begin
+        BL := Outline.GetState_BendingLine(I);
+        A := BL.FromPoint;
+        B := BL.ToPoint;
+        If (A.X = P.X) And (A.Y = P.Y) And (B.X = Q.X) And (B.Y = Q.Y) Then
+        Begin
+            Result := True;
+            Exit;
+        End;
+    End;
+End;
+
+{ Puts back the saved bend lines a region rebuild took out of the board's }
+{ own list (it empties it, measured on AD 26.11). A region's              }
+{ CreateBendingLine adds to that list in Advanced mode. Answers how many  }
+{ saved lines are still missing.                                          }
+Function FlexRestoreBends(Board : IPCB_Board; L : TStringList) : Integer;
+Var
+    Reg : IPCB_BoardRegion;
+    I : Integer;
+    P, Q : TPoint;
+Begin
+    Result := 0;
+    Reg := Nil;
+    Try Reg := Board.GetState_BoardRegionManager.GetProperty_BoardRegion(0); Except Reg := Nil; End;
+    I := 0;
+    While I + 6 < L.Count Do
+    Begin
+        P := Point(StrToInt(L.Strings[I]), StrToInt(L.Strings[I + 1]));
+        Q := Point(StrToInt(L.Strings[I + 2]), StrToInt(L.Strings[I + 3]));
+        If Not FlexHasBend(Board, P, Q) Then
+        Begin
+            If Reg <> Nil Then
+                Reg.CreateBendingLine(P, Q, StrToInt(L.Strings[I + 4]),
+                    StrToInt(L.Strings[I + 5]), StrToInt(L.Strings[I + 6]) / 1000);
+            If Not FlexHasBend(Board, P, Q) Then Inc(Result);
+        End;
+        I := I + 7;
+    End;
+End;
+
+{ Rebuilds the layer stack regions (Full: from the outline as well as the  }
+{ split lines). In Advanced mode the rebuild empties the board's own bend  }
+{ line list (measured on AD 26.11), so the lines are saved first and put  }
+{ back. Answers how many could not be put back.                           }
+Function FlexRebuildRegions(Board : IPCB_Board; Full : Boolean) : Integer;
+Var
+    L : TStringList;
+Begin
+    Result := 0;
+    If Not FlexAdvanced(Board) Then
+    Begin
+        Board.RebuildSplitBoardRegions(Full);
+        Exit;
+    End;
+    L := TStringList.Create;
+    Try
+        FlexSaveBends(Board, L);
+        Board.RebuildSplitBoardRegions(Full);
+        Result := FlexRestoreBends(Board, L);
+    Finally
+        L.Free;
+    End;
+End;
+
 { After the outline is rewritten: Altium's own refresh of the cached size,   }
 { as the community outline scripts do (PolygonReFitBO.pas). Apart from the  }
 { caller, so these two calls are the only new identifiers in one place.      }
@@ -3446,7 +3978,7 @@ Begin
     Board.BoardOutline.SetState_XSizeYSize;
     Board.BoardOutline.GraphicallyInvalidate;
     Board.UpdateBoardOutline;
-    Board.RebuildSplitBoardRegions(True);
+    FlexRebuildRegions(Board, True);
 End;
 
 { A polygon or board outline holds one segment past PointCount: the closing }
@@ -3468,7 +4000,7 @@ End;
 { The first property a filter names that the PCB getter does not answer,  }
 { or ''. The getter returns '' for an unknown name, so Foo= matched every   }
 { object and Foo=x matched none, neither of which the caller meant.         }
-Function InvalidPCBFilterProperty(FilterStr : String) : String;
+Function InvalidPCBFilterProperty(FilterStr : String; NoFillMask : Boolean) : String;
 Var
     Remaining, Condition, PropName : String;
     PipePos, EqPos : Integer;
@@ -3493,7 +4025,8 @@ Begin
         Begin
             PropName := Copy(Condition, 1, EqPos - 1);
             { An unavailable value compared with != could select every pad. }
-            If (Not IsKnownPCBProperty(PropName)) Or UnsupportedPasteMaskProperty(PropName) Then
+            If (Not IsKnownPCBProperty(PropName)) Or UnsupportedPasteMaskProperty(PropName)
+                Or (NoFillMask And FillMaskProperty(PropName)) Then
             Begin
                 Result := PropName;
                 Exit;
@@ -3508,6 +4041,7 @@ Function ProcessActivePCBDoc(ObjTypeInt : Integer;
 Var
     Board : IPCB_Board;
     TotalMatched : Integer;
+    NoFillMask : Boolean;
     JsonItems, Why, BadLayer, BadCond, Canon, IndexJson : String;
 Begin
     BadCond := FilterProblem(FilterStr);
@@ -3516,8 +4050,10 @@ Begin
         Result := BuildErrorResponse(RequestId, 'BAD_FILTER', BadFilterMessage(BadCond));
         Exit;
     End;
-    BadCond := InvalidPCBFilterProperty(FilterStr);
-    If UnsupportedPasteMaskProperty(BadCond) Then
+    NoFillMask := False;
+    If FillMaskOwner(ObjTypeInt) Then NoFillMask := AltiumVersionCode(0) < 2200;
+    BadCond := InvalidPCBFilterProperty(FilterStr, NoFillMask);
+    If UnsupportedPasteMaskProperty(BadCond) Or (NoFillMask And FillMaskProperty(BadCond)) Then
     Begin
         Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',
             BadCond + ' cannot be used as a filter on this Altium version. Nothing was matched or changed.');
@@ -3572,7 +4108,7 @@ Begin
     End;
     If SetStr <> '' Then
     Begin
-        BadCond := UnsupportedPCBMaskAssignment(SetStr);
+        BadCond := UnsupportedPCBMaskAssignment(SetStr, NoFillMask);
         If BadCond <> '' Then
         Begin
             Result := BuildErrorResponse(RequestId, 'UNSUPPORTED_VERSION',

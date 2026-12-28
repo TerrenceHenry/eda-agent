@@ -133,17 +133,76 @@ def test_the_version_is_ahead_of_every_tag_that_parses():
         return
     version = _declared_version()
 
-    def parts(text: str):
-        bits = text.lstrip("vV").split(".")
-        if len(bits) < 2 or not all(b.isdigit() for b in bits[:3]):
-            return None
-        return tuple(int(b) for b in bits[:3])
+    from eda_agent.updates import _version_key
 
-    mine = parts(version)
-    if mine is None:
-        pytest.skip(f"declared version {version!r} is not plain numeric")
-    higher = [t for t in tags
-              if (p := parts(t)) is not None and p >= mine]
+    # The fork follows the upstream release with X.Y.Z.postN. Compare
+    # the full version so the base release sorts before its post-release.
+    number = re.compile(r"\d+\.\d+(?:\.\d+)?(?:\.(?:dev|post)\d+)?")
+    assert number.fullmatch(version)
+    higher = [t for t in tags if number.fullmatch(t.lstrip("vV"))
+              and _version_key(t.lstrip("vV")) >= _version_key(version)]
     assert not higher, (
         f"declared version {version} is not ahead of existing tag(s) "
         f"{sorted(higher)[:3]}. A release number must move forwards.")
+
+
+def test_a_release_version_is_declared_only_on_its_tagged_commit():
+    """Between releases main declares the next version as X.Y.Z.devN, so a
+    build from main never names a release that has not been published.
+    A final X.Y.Z belongs to the commit scripts/release.py tags."""
+    version = _declared_version()
+    if re.fullmatch(r"\d+\.\d+\.\d+\.dev\d+", version):
+        return
+    # A fork build identifies its base and revision without issuing an
+    # upstream release tag. Reused or older revisions still fail above.
+    if re.fullmatch(r"\d+\.\d+\.\d+\.post[1-9]\d*", version):
+        return
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), (
+        f"{version!r} must be X.Y.Z, X.Y.Z.devN or X.Y.Z.postN")
+    if not _tags():
+        return
+    here = _git("tag", "--points-at", "HEAD").stdout.split()
+    assert f"v{version}" in here, (
+        f"pyproject.toml declares the release {version} on a commit that is "
+        f"not tagged v{version}. Declare {version}.dev0 until the release; "
+        "scripts/release.py writes the release version, tags it and moves "
+        "main on to the next .dev0.")
+
+
+def test_a_dev_version_is_older_than_its_release():
+    from eda_agent.updates import _version_key
+
+    order = ["0.8.5", "0.8.6.dev0", "0.8.6.dev3", "0.8.6",
+             "0.8.6.post1", "0.8.6.post10", "0.8.7.dev0", "0.9.0", "1.0"]
+    assert sorted(order, key=_version_key) == order
+
+
+def test_the_release_script_moves_main_on(tmp_path, monkeypatch):
+    import importlib.util
+    import shutil
+
+    spec = importlib.util.spec_from_file_location("release", REPO / "scripts" / "release.py")
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
+    for name in ("pyproject.toml", "server.json"):
+        shutil.copy(REPO / name, tmp_path / name)
+    (tmp_path / "__init__.py").write_text('"""x"""\n\n__version__ = "0.1.0.dev0"\n')
+    (tmp_path / "RV.md").write_text("and `mcp_server_version` = `0.0.1`.\n")
+    monkeypatch.setattr(release, "_PYPROJECT", tmp_path / "pyproject.toml")
+    monkeypatch.setattr(release, "_SERVER_JSON", tmp_path / "server.json")
+    monkeypatch.setattr(release, "_INIT", tmp_path / "__init__.py")
+    monkeypatch.setattr(release, "_VERIFICATION", tmp_path / "RV.md")
+    before = (tmp_path / "server.json").read_text(encoding="utf-8")
+
+    release.write_version("3.4.5")
+    import json
+    server = json.loads((tmp_path / "server.json").read_text(encoding="utf-8"))
+    assert server["version"] == server["packages"][0]["version"] == "3.4.5"
+    assert release.declared() == "3.4.5"
+    assert '__version__ = "3.4.5"' in (tmp_path / "__init__.py").read_text()
+    assert "`3.4.5`" in (tmp_path / "RV.md").read_text()
+    # Only the version lines change.
+    changed = [a for a, b in zip(before.splitlines(),
+                                 (tmp_path / "server.json").read_text().splitlines()) if a != b]
+    assert len(changed) == 2
+    assert release.next_dev("3.4.5") == "3.4.6.dev0"

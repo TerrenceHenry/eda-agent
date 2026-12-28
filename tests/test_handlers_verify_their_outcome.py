@@ -144,13 +144,13 @@ def test_the_write_tools_read_back_before_claiming_success():
 
 
 def test_file_producing_tools_check_the_file_exists():
-    """proj_export_pdf named a PDF it never wrote; run_output likewise."""
+    """A PDF is confirmed on disk; run_output writes none and says so."""
     proj = _decommented(_src("Project.pas"))
     assert "FileExists" in _body(proj, "Proj_ExportPDF"), (
         "proj_export_pdf must confirm the file before claiming it")
     out = _body(proj, "Proj_GenerateOutput")
-    assert "DirectoryExists" in out and "FileExists" in out, (
-        "proj_run_output reported generated:true having written nothing")
+    assert "RunProcess(" not in out and '"generated":true' not in out, (
+        "proj_run_output starts no exporter, so it must claim no file")
 
 
 def test_run_process_reports_dispatch_not_success():
@@ -293,8 +293,8 @@ def test_batch_failures_say_which_item_and_why():
 def test_the_measured_modal_tools_are_declared_modal():
     """Published as silent, each one blocks the bridge on a dialog."""
     from eda_agent.tools.metadata import INTERACTION_OVERRIDES, MODAL
-    for name in ("proj_export_pdf", "proj_run_output",
-                 "lib_reload_library", "proj_remove_document", "proj_close"):
+    for name in ("proj_export_pdf", "lib_reload_library",
+                 "proj_remove_document", "proj_close"):
         assert INTERACTION_OVERRIDES.get(name) == MODAL, (
             f"{name} was measured raising a modal that blocks the bridge")
 
@@ -475,7 +475,7 @@ def test_pcb_transactions_survive_an_exception():
     without a successful save while SchLib documents beside them saved
     normally, so the authored footprints existed only in memory.
 
-    The loop body calls MatchesFilterPCB, BuildObjectJsonPCB and
+    The loop body calls MatchesSplitPCB, BuildObjectJsonPCB and
     ApplySetPropertiesPCB on caller-supplied property names, so an
     exception there is an ordinary outcome rather than a remote one.
     """
