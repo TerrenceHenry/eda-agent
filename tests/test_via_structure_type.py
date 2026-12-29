@@ -85,7 +85,15 @@ def test_a_via_with_no_structure_reads_none_not_minus_one():
     assert "Result := VS.StructureType;" in body
     assert "'-1'" not in _fn("RowsPadVia.pas", "RowsPVViaStructure")
     json = _fn("PCB.pas", "ViaStructureJson")
-    assert "Result := ViaStructureFields(ViaStructureOf(Via));" in json
+    assert "N := ViaStructureOf(Via);" in json
+    assert "Result := ViaStructureFields(N);" in json
+    # An unavailable type does not mean type 0 or an empty feature list.
+    gate = json.index("If N < 0 Then")
+    missing = json.index("JsonRaw('features', 'null')")
+    assert json.index("N := ViaStructureOf(Via);") < gate < missing
+    assert missing < json.index("Else", missing) < json.index("Via.ViaStructure;")
+    assert json.index("VS.FeaturesCount") < json.index("BD := Via;")
+    assert "End;\n    BD := Via;" in json.replace("\r\n", "\n")
     assert "JsonInt('structure_type', -1)" not in json
 
 

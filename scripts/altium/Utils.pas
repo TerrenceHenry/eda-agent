@@ -69,6 +69,17 @@ Begin
     Result := Major * 100 + Minor;
 End;
 
+{ AD 21.4 lacks both project net colour methods. Check before the board }
+{ starts an edit, since from_project can accompany other net changes. }
+Function ProjectNetColorRefusal(RequestId : String) : String;
+Begin
+    Result := '';
+    If AltiumVersionCode(0) < 2200 Then
+        Result := BuildErrorResponse(RequestId, 'UNSUPPORTED',
+            'Project net colours are unavailable on this Altium version. '
+            + 'Use pcb_net_display without from_project to read the separate board colour.');
+End;
+
 { Custom pad shapes arrived in Altium Designer 22.8 (release notes, August  }
 { 2022). Before that eCustomShape is an undeclared identifier: on AD 21.4   }
 { a pad read that reached it stopped the polling loop with an error box no  }
@@ -1080,13 +1091,11 @@ End;
 Function ViaStructureOf(Via : IPCB_Via) : Integer;
 Var
     VS : IPCB_ViaStructure;
-    Code : Integer;
 Begin
     Result := -1;
-    { Library via reads ask this on any Altium. Where a version lacks the  }
-    { member, asking stops the script, so an older one answers unreadable. }
-    Code := AltiumVersionCode(0);
-    If (Code > 0) And (Code < 2500) Then Exit;
+    { On AD 21.4 the missing member halts the script even inside Try. }
+    { Treat an unknown version as unreadable too. }
+    If AltiumVersionCode(0) < 2500 Then Exit;
     VS := Nil;
     Try VS := Via.ViaStructure; Except Exit; End;
     If VS = Nil Then

@@ -31,12 +31,28 @@ def _fn(unit: str, func: str) -> str:
      "CreatePrimitiveParametersWithoutVariant"),
     ("Utils.pas", "ViaStructureSet", "If AltiumVersionCode(0) < 2600 Then Exit;",
      "ViaStructureType :="),
-    ("Utils.pas", "ViaStructureOf", "(Code < 2500) Then Exit;", "Via.ViaStructure"),
+    ("Utils.pas", "ViaStructureOf", "If AltiumVersionCode(0) < 2500 Then Exit;", "Via.ViaStructure"),
 ])
 def test_the_version_is_checked_before_the_member(unit, func, gate, member):
     body = _fn(unit, func)
     assert gate in body
     assert body.index(gate) < body.index(member)
+
+
+def test_project_colour_is_refused_before_reads_writes_or_board_edits():
+    guard = _fn("Utils.pas", "ProjectNetColorRefusal")
+    assert guard.index("If AltiumVersionCode(0) < 2200 Then") < guard.index("'UNSUPPORTED'")
+    project = _fn("Project.pas", "Proj_NetColor")
+    board = _fn("PCB.pas", "PCB_NetDisplay")
+    check = "Result := ProjectNetColorRefusal(RequestId);"
+    leave = "If Result <> '' Then Exit;"
+    assert project.index(check) < project.index(leave) < project.index("Project.DM_GetNetColorByName")
+    assert project.index(leave) < project.index("Project.DM_SetNetColorByName")
+    # An ordinary board colour read still works. A combined update must fail
+    # before the first change to connection lines, jumpers or colours.
+    assert "If FromStr = 'true' Then\n    Begin\n        " + check in board
+    assert board.index(check) < board.index(leave) < board.index("PcbBeginEdit(0);")
+    assert board.index("PcbBeginEdit(0);") < board.index("Project.DM_GetNetColorByName")
 
 
 def test_ismirrored_is_asked_only_of_types_that_have_it():

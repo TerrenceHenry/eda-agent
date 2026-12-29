@@ -2302,6 +2302,7 @@ def register_pcb_tools(mcp):
         ``color`` with ``use_net_color=True`` draws nets in your colour;
         ``from_project=True`` gives each net its project colour
         (proj_net_color) so board and schematic highlight alike.
+        On AD21, omit ``from_project`` to work with the board colour alone.
 
         Args:
             nets: Net names; with from_project and no nets, every net on
@@ -3885,6 +3886,9 @@ def register_pcb_tools(mcp):
         and its features (tenting, plugging, filling and capping, each with
         side and material; Altium's numbers) and its back drilling (stub
         lengths and hole oversize). Vias that agree are counted together.
+        Before AD25 or when the protection type cannot be read, the type,
+        name, label and features are null. Vias then group by back drilling
+        alone. A null type leaves protection unknown, while 0 means none.
 
         Args:
             limit: The most distinct kinds listed.

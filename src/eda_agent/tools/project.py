@@ -3840,6 +3840,9 @@ def register_project_tools(mcp):
     ) -> dict[str, Any]:
         """Read, or set, the colour the project gives a net.
 
+        AD21 lacks the project net colour API. Use pcb_net_display without
+        ``from_project`` for the separate colour stored on the board.
+
         Args:
             net: The net name.
             color: "#RRGGBB", "none" to clear the project's colour for
