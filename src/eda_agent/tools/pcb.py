@@ -127,7 +127,7 @@ def stack_manager_out_of_step(manager: dict[str, Any],
     """Where the Layer Stack Manager's own model disagrees with the board.
 
     ``manager`` is a pcb.layer_stack_manager reply, ``physical`` a
-    pcb.physical_stack reply. The manager keeps its own copy of the stack
+    pcb.get_physical_stack reply. The manager keeps its own copy of the stack
     and a script write to the board's stack does not reach it, so the
     manager can go on showing old values. Each difference is one entry
     (layer, field, board, stack_manager); none means the two agree.
@@ -220,7 +220,7 @@ async def sync_stack_manager(bridge: Any, dry_run: bool = False) -> dict[str, An
         return {"supported": False, "skipped": True, "reason": exc.message}
     if not isinstance(lsm, dict) or "layers" not in lsm:
         return lsm
-    physical = await bridge.send_command_async("pcb.physical_stack", {})
+    physical = await bridge.send_command_async("pcb.get_physical_stack", {})
     diff = stack_manager_out_of_step(lsm, physical)
     if not diff:
         return {"in_step": True, "changes": [], "dry_run": dry_run}
@@ -239,7 +239,7 @@ async def sync_stack_manager(bridge: Any, dry_run: bool = False) -> dict[str, An
     if not isinstance(applied, dict) or applied.get("success") is False:
         return applied
     after = await bridge.send_command_async("pcb.layer_stack_manager", {})
-    physical_after = await bridge.send_command_async("pcb.physical_stack", {})
+    physical_after = await bridge.send_command_async("pcb.get_physical_stack", {})
     left = (stack_manager_out_of_step(after, physical_after)
             if isinstance(after, dict) and "layers" in after else None)
     # The apply writes the model into the board: the board's own stack
@@ -257,7 +257,7 @@ async def sync_stack_manager(bridge: Any, dry_run: bool = False) -> dict[str, An
 def board_stack_changes(before: dict[str, Any],
                         after: dict[str, Any]) -> list[dict[str, Any]]:
     """Each layer value of the board's stack that differs between two
-    pcb.physical_stack replies (layer, field, before, after)."""
+    pcb.get_physical_stack replies (layer, field, before, after)."""
     fields = ("kind", "thickness_mils", "constant", "material", "dielectric_type")
     old = {l.get("name"): l for l in before.get("layers") or []}
     new = {l.get("name"): l for l in after.get("layers") or []}
@@ -3336,12 +3336,11 @@ def register_pcb_tools(mcp):
             board has one stack per kind of board region (``stacks_count``
             more than 1), each listed by pcb_layer_stack_manager.
         """
-        params: dict[str, Any] = {}
-        if style is not None:
-            if style < 0:
-                return {"ok": False, "reason": "style is 0 or more"}
-            params["style"] = str(style)
-        return await get_bridge().send_command_async("pcb.physical_stack", params)
+        if style is None:
+            return await get_bridge().send_command_async("pcb.get_physical_stack", {})
+        if style < 0:
+            return {"ok": False, "reason": "style is 0 or more"}
+        return await get_bridge().send_command_async("pcb.physical_stack", {"style": str(style)})
 
     @mcp.tool()
     async def pcb_layer_stack_manager(include_model: str = "",
@@ -3421,7 +3420,7 @@ def register_pcb_tools(mcp):
                 result["branches"] = stacks["branches"]
                 drill_pair_stacks(result.get("drill_pairs") or [], stacks["stacks"])
         if compare and isinstance(result, dict) and "layers" in result:
-            physical = await bridge.send_command_async("pcb.physical_stack", {})
+            physical = await bridge.send_command_async("pcb.get_physical_stack", {})
             diff = stack_manager_out_of_step(result, physical)
             result["out_of_step"] = diff
             result["in_step"] = not diff
@@ -3526,7 +3525,7 @@ def register_pcb_tools(mcp):
         if apply and not force:
             if manager is None:
                 manager = await bridge.send_command_async("pcb.layer_stack_manager", {})
-            physical = await bridge.send_command_async("pcb.physical_stack", {})
+            physical = await bridge.send_command_async("pcb.get_physical_stack", {})
             diff = stack_manager_out_of_step(manager, physical)
             if diff:
                 return {"ok": False,
@@ -3625,7 +3624,7 @@ def register_pcb_tools(mcp):
         on_board = {"board_path": board}
 
         async def rows() -> list[dict[str, Any]]:
-            reply = await bridge.send_command_async("pcb.physical_stack", {})
+            reply = await bridge.send_command_async("pcb.get_physical_stack", {})
             return (reply or {}).get("layers", []) if isinstance(reply, dict) else []
 
         async def copper() -> list[dict[str, Any]]:
@@ -8103,7 +8102,7 @@ def register_pcb_tools(mcp):
         bridge = get_bridge()
         if not force:
             manager = await bridge.send_command_async("pcb.layer_stack_manager", {})
-            physical = await bridge.send_command_async("pcb.physical_stack", {})
+            physical = await bridge.send_command_async("pcb.get_physical_stack", {})
             diff = stack_manager_out_of_step(manager, physical)
             if diff:
                 return {"ok": False,

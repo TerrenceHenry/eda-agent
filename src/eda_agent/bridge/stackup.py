@@ -25,14 +25,14 @@ async def layer_stackup(bridge, timeout: Optional[float] = None) -> Any:
 
 async def fill_dielectrics(bridge, result: Any) -> Any:
     """Each copper layer's dielectric (the one beneath it) from
-    ``pcb.physical_stack``, when no layer of ``result`` has one; marked with
+    ``pcb.get_physical_stack``, when no layer of ``result`` has one; marked with
     ``dielectrics_from``. The reply as it was when that fails or the copper
     layers do not match."""
     layers = (result or {}).get("layers") if isinstance(result, dict) else None
     if not layers or any(float(l.get("dielectric_height_mils") or 0) > 0 for l in layers):
         return result
     try:
-        phys = await bridge.send_command_async("pcb.physical_stack", {})
+        phys = await bridge.send_command_async("pcb.get_physical_stack", {})
     except Exception:  # noqa: BLE001 - the reply stands as read
         return result
     stack = [l for l in (phys or {}).get("layers") or []

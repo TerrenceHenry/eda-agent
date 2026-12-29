@@ -123,7 +123,12 @@ READONLY_VERB_PREFIXES = (
 #: layer_info reads layer facts; pick waits for the person at Altium to
 #: click a point or an object and says what it was. Both change nothing,
 #: so they run in read-only mode too.
-READONLY_VERBS_EXACT = ("ping", "layer_info", "pick", "format_value")
+READONLY_VERBS_EXACT = (
+    "ping", "layer_info", "pick",
+    "plane_state", "plane_connections", "via_structures", "layer_stack_manager",
+    "file_documents", "component_models", "multiboard_connections", "reference_zones",
+    "format_value",
+)
 
 
 def command_is_read_only(command: str) -> bool:
@@ -234,6 +239,26 @@ _NO_EDIT_VERBS_EXACT = (
 )
 #: An action argument naming a read.
 _NO_EDIT_ACTIONS = ("get", "list", "read", "status")
+
+# These handlers inspect unless a setter argument is non-empty. Match the
+# exact command, before the general action rule. Even "0" and "false" can
+# be writes. This only skips the fallback edit record, never a handler's
+# explicit dirty notification or the read-only gate on a mixed command.
+_SETTER_FIELDS = {
+    "pcb.physical_stack": ("style",),
+    "pcb.board_options": ("polygon_name_template", "display_unit", "origin_x", "origin_y"),
+    "pcb.output_options": ("set",),
+    "pcb.net_display": ("show_connections", "loop_removal", "use_net_color",
+                        "show_jumpers", "color", "from_project"),
+    "project.net_color": ("color",),
+    "generic.sheet_options": (
+        "zones_x", "zones_y", "custom_zones_x", "custom_zones_y", "margin_width",
+        "custom_margin_width", "border_style", "reference_zones", "show_template_graphics",
+        "title_block_on", "border_on", "zone_origin", "document_font_id", "sheet_color",
+        "border_color",
+    ),
+}
+
 #: Altium processes (run_process) that open, save, close or move between
 #: documents, or move only the view or the selection: the part after the
 #: colon, lower case. Any other process counts as an edit of the document
@@ -258,8 +283,14 @@ def _process_action(command: str, params: dict | None) -> str:
 
 def command_leaves_documents(command: str, params: dict | None = None) -> bool:
     """Does this command leave the content of every open document as it was?"""
-    verb = (command or "").strip().lower().split(".", 1)[-1]
-    action = str((params or {}).get("action", "")).strip().lower()
+    name = (command or "").strip().lower()
+    params = params or {}
+    if name in _SETTER_FIELDS:
+        return all(params.get(key, "") == "" for key in _SETTER_FIELDS[name])
+    verb = name.split(".", 1)[-1]
+    action = str(params.get("action", "")).strip().lower()
+    if name == "pcb.local_grid" and action == "at":
+        return True
     proc = _process_action(command, params)
     return (command_only_looks(command) or verb.startswith(_NO_EDIT_VERB_PREFIXES)
             or verb in _NO_EDIT_VERBS_EXACT or action in _NO_EDIT_ACTIONS
@@ -295,7 +326,17 @@ def pascal_command_rules() -> str:
     closes = either([f"(Cmd = '{c}')" for c in _CLOSE_COMMANDS])
     looks = either(["CommandIsReadOnly(Command)"]
                    + [f"(Verb = '{v}')" for v in LOOK_VERBS_EXACT])
-    leaves = either(["CommandOnlyLooks(Command)"]
+    inspections = []
+    for command, fields in _SETTER_FIELDS.items():
+        empty = "\n            And ".join(
+            f"(ExtractJsonValue(Params, '{key}') = '')" for key in fields)
+        inspections.append(f"""    If Cmd = '{command}' Then
+    Begin
+        Result := {empty};
+        Exit;
+    End;""")
+    leaves = either(["CommandOnlyLooks(Command)",
+                     "((Cmd = 'pcb.local_grid') And (Op = 'at'))"]
                     + [f"ActionHasPrefix(Verb, '{p}')" for p in _NO_EDIT_VERB_PREFIXES]
                     + [f"(Verb = '{v}')" for v in _NO_EDIT_VERBS_EXACT]
                     + [f"(Op = '{a}')" for a in _NO_EDIT_ACTIONS]
@@ -351,8 +392,10 @@ End;
 {{ the bridge's edited record is not marked for it (EdAfterCommand).   }}
 Function CommandLeavesDocuments(Command : String; Params : String) : Boolean;
 Var
-    Verb, Op, Proc : String;
+    Cmd, Verb, Op, Proc : String;
 Begin
+    Cmd := LowerCase(Trim(Command));
+{chr(10).join(inspections)}
     Verb := CommandVerb(Command);
     Op := LowerCase(Trim(ExtractJsonValue(Params, 'action')));
     Proc := '';

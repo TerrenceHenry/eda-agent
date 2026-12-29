@@ -2735,6 +2735,14 @@ Begin
         Or (Verb = 'ping')
         Or (Verb = 'layer_info')
         Or (Verb = 'pick')
+        Or (Verb = 'plane_state')
+        Or (Verb = 'plane_connections')
+        Or (Verb = 'via_structures')
+        Or (Verb = 'layer_stack_manager')
+        Or (Verb = 'file_documents')
+        Or (Verb = 'component_models')
+        Or (Verb = 'multiboard_connections')
+        Or (Verb = 'reference_zones')
         Or (Verb = 'format_value');
 End;
 
@@ -2791,8 +2799,61 @@ End;
 { the bridge's edited record is not marked for it (EdAfterCommand).   }
 Function CommandLeavesDocuments(Command : String; Params : String) : Boolean;
 Var
-    Verb, Op, Proc : String;
+    Cmd, Verb, Op, Proc : String;
 Begin
+    Cmd := LowerCase(Trim(Command));
+    If Cmd = 'pcb.physical_stack' Then
+    Begin
+        Result := (ExtractJsonValue(Params, 'style') = '');
+        Exit;
+    End;
+    If Cmd = 'pcb.board_options' Then
+    Begin
+        Result := (ExtractJsonValue(Params, 'polygon_name_template') = '')
+            And (ExtractJsonValue(Params, 'display_unit') = '')
+            And (ExtractJsonValue(Params, 'origin_x') = '')
+            And (ExtractJsonValue(Params, 'origin_y') = '');
+        Exit;
+    End;
+    If Cmd = 'pcb.output_options' Then
+    Begin
+        Result := (ExtractJsonValue(Params, 'set') = '');
+        Exit;
+    End;
+    If Cmd = 'pcb.net_display' Then
+    Begin
+        Result := (ExtractJsonValue(Params, 'show_connections') = '')
+            And (ExtractJsonValue(Params, 'loop_removal') = '')
+            And (ExtractJsonValue(Params, 'use_net_color') = '')
+            And (ExtractJsonValue(Params, 'show_jumpers') = '')
+            And (ExtractJsonValue(Params, 'color') = '')
+            And (ExtractJsonValue(Params, 'from_project') = '');
+        Exit;
+    End;
+    If Cmd = 'project.net_color' Then
+    Begin
+        Result := (ExtractJsonValue(Params, 'color') = '');
+        Exit;
+    End;
+    If Cmd = 'generic.sheet_options' Then
+    Begin
+        Result := (ExtractJsonValue(Params, 'zones_x') = '')
+            And (ExtractJsonValue(Params, 'zones_y') = '')
+            And (ExtractJsonValue(Params, 'custom_zones_x') = '')
+            And (ExtractJsonValue(Params, 'custom_zones_y') = '')
+            And (ExtractJsonValue(Params, 'margin_width') = '')
+            And (ExtractJsonValue(Params, 'custom_margin_width') = '')
+            And (ExtractJsonValue(Params, 'border_style') = '')
+            And (ExtractJsonValue(Params, 'reference_zones') = '')
+            And (ExtractJsonValue(Params, 'show_template_graphics') = '')
+            And (ExtractJsonValue(Params, 'title_block_on') = '')
+            And (ExtractJsonValue(Params, 'border_on') = '')
+            And (ExtractJsonValue(Params, 'zone_origin') = '')
+            And (ExtractJsonValue(Params, 'document_font_id') = '')
+            And (ExtractJsonValue(Params, 'sheet_color') = '')
+            And (ExtractJsonValue(Params, 'border_color') = '');
+        Exit;
+    End;
     Verb := CommandVerb(Command);
     Op := LowerCase(Trim(ExtractJsonValue(Params, 'action')));
     Proc := '';
@@ -2804,6 +2865,7 @@ Begin
         If Proc = '' Then Proc := '?';
     End;
     Result := CommandOnlyLooks(Command)
+        Or ((Cmd = 'pcb.local_grid') And (Op = 'at'))
         Or ActionHasPrefix(Verb, 'save')
         Or ActionHasPrefix(Verb, 'close')
         Or ActionHasPrefix(Verb, 'select')

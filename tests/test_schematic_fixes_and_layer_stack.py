@@ -354,7 +354,7 @@ def test_the_stack_tool_plans_dry_and_wants_a_saved_board(monkeypatch):
                         {"kind": "copper", "name": "Bot", "thickness_mils": 1.4}]}
     answers = {"application.get_active_document": {"file_path": "C:/B.PcbDoc",
                                                    "modified": True},
-               "pcb.physical_stack": board,
+               "pcb.get_physical_stack": board,
                "pcb.copper_layers": {"layers": [{"name": "Top", "id": 1, "occupied": True},
                                                 {"name": "Bot", "id": 32, "occupied": True}]}}
     tools, bridge = _registered(pcb, "register_pcb_tools", monkeypatch, answers)

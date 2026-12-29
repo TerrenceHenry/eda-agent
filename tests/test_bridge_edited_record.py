@@ -77,6 +77,51 @@ def test_edits_do_not_leave_documents(command):
     assert not safety.command_leaves_documents(command)
 
 
+@pytest.mark.parametrize("command", [
+    "pcb.get_physical_stack", "pcb.plane_state", "pcb.plane_connections",
+    "pcb.via_structures", "pcb.layer_stack_manager", "project.file_documents",
+    "project.component_models", "project.multiboard_connections", "generic.reference_zones",
+])
+def test_inspections_neither_claim_nor_mark_the_document(command):
+    assert safety.command_is_read_only(command)
+    assert safety.command_only_looks(command)
+    assert safety.command_leaves_documents(command)
+
+
+@pytest.mark.parametrize("command,query,change", [
+    ("pcb.physical_stack", {}, {"style": "0"}),
+    ("pcb.physical_stack", {"style": ""}, {"style": 0, "action": "read"}),
+    ("pcb.board_options", {}, {"origin_y": "0"}),
+    ("pcb.output_options", {"group": "gerber", "names": "Units"}, {"set": "Units=0"}),
+    ("pcb.net_display", {"nets": "GND"}, {"show_jumpers": "false"}),
+    ("project.net_color", {"net": "GND"}, {"color": "0"}),
+    ("generic.sheet_options", {}, {"border_on": "false"}),
+    ("pcb.local_grid", {"action": "at", "x": "2"}, {"action": "delete_all"}),
+])
+def test_mixed_commands_only_skip_the_journal_when_inspecting(command, query, change):
+    # Skipping the fallback journal entry must not grant write verbs read-only access.
+    assert not safety.command_is_read_only(command)
+    assert safety.command_leaves_documents(command, query)
+    assert not safety.command_leaves_documents(command, {**query, **change})
+
+
+@pytest.mark.parametrize("command,unit,routine,query_keys", [
+    ("pcb.physical_stack", "PCB", "PCB_PhysicalStack", set()),
+    ("pcb.board_options", "PCB", "PCB_BoardOptions", set()),
+    ("pcb.output_options", "PCB", "PCB_OutputOptions", {"group", "names"}),
+    ("pcb.net_display", "PCB", "PCB_NetDisplay", {"nets"}),
+    ("project.net_color", "Project", "Proj_NetColor", {"project_path", "net"}),
+    ("generic.sheet_options", "Generic", "Gen_SheetOptions", set()),
+])
+def test_every_setter_in_a_mixed_handler_counts_as_an_edit(command, unit, routine, query_keys):
+    # Catch new handler arguments before a write can be mistaken for an inspection.
+    body = _routine(unit + ".pas", routine)
+    keys = set(re.findall(r"ExtractJsonValue\(Params, '([^']+)'\)", body))
+    assert keys > query_keys
+    for key in keys - query_keys:
+        assert not safety.command_leaves_documents(command, {key: "0"}), key
+
+
 def test_an_action_naming_a_read_leaves_documents():
     assert safety.command_leaves_documents("pcb.embedded_data", {"action": "get"})
     assert not safety.command_leaves_documents("pcb.embedded_data", {"action": "write"})
@@ -134,6 +179,12 @@ end;
         ("generic.run_process", '{}', False),
         ("pcb.place_tracks", '{"process":"WorkspaceManager:OpenObject"}', False),
         ("pcb.embedded_data", '{"action":"get"}', True),
+        ("pcb.physical_stack", '{}', True),
+        ("pcb.physical_stack", '{"style":"0","action":"read"}', False),
+        ("pcb.plane_state", '{}', True),
+        ("pcb.local_grid", '{"action":"at"}', True),
+        ("pcb.board_options", '{"origin_y":"0"}', False),
+        ("generic.sheet_options", '{"border_on":"false"}', False),
     ]
     body = [f"  WriteLn(CommandLeavesDocuments({_pas(c)}, {_pas(p)}));" for c, p, _ in cases]
     program = "\n".join(["program rules;", "{$mode delphi}{$H+}", "uses SysUtils;", stubs,

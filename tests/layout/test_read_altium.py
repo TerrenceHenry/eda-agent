@@ -244,7 +244,7 @@ def test_the_physical_stack_is_kept_for_impedance_and_its_absence_reads_as_none(
     assert read_board(send).meta["stack"] == [], "a reply without it"
 
     def with_stack(cmd, params):
-        if cmd == "pcb.physical_stack":
+        if cmd == "pcb.get_physical_stack":
             return {"layers": [
                 {"kind": "solder_mask", "name": "Top Solder", "thickness_mils": 0.4},
                 {"kind": "copper", "name": "Top Layer", "thickness_mils": 1.4},
@@ -255,6 +255,38 @@ def test_the_physical_stack_is_kept_for_impedance_and_its_absence_reads_as_none(
     stack = read_board(with_stack).meta["stack"]
     assert [l["kind"] for l in stack] == ["copper", "dielectric", "copper"]
     assert stack[1] == {"kind": "dielectric", "name": "Core", "thickness": 59.0, "er": 4.3}
+
+
+def test_empty_or_failed_stack_inspection_does_not_retry_a_write_verb():
+    from eda_agent.layout.read_altium import _physical_stack
+
+    for result in ({"layers": []}, {}, TimeoutError()):
+        calls = []
+
+        def send(cmd, params):
+            calls.append(cmd)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        assert _physical_stack(send) == []
+        assert calls == ["pcb.get_physical_stack"]
+
+
+def test_a_bridge_without_the_stack_getter_keeps_its_legacy_read():
+    from eda_agent.bridge.exceptions import AltiumCommandError
+    from eda_agent.layout.read_altium import _physical_stack
+
+    calls = []
+
+    def send(cmd, params):
+        calls.append((cmd, params))
+        if cmd == "pcb.get_physical_stack":
+            raise AltiumCommandError("Unknown PCB action", code="UNKNOWN_ACTION")
+        return {"layers": [{"name": "Top", "kind": "copper"}]}
+
+    assert _physical_stack(send)[0]["name"] == "Top"
+    assert calls == [("pcb.get_physical_stack", {}), ("pcb.physical_stack", {})]
 
 
 def test_a_hatched_pours_tracks_and_arcs_are_its_pour_not_routing():

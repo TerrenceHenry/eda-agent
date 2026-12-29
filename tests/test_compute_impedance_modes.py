@@ -174,7 +174,7 @@ class _Bridge:
             if (params or {}).get("include_model") == "records":
                 out["model"] = self.model
             return out
-        if command == "pcb.physical_stack":
+        if command == "pcb.get_physical_stack":
             return self.board
         if command == "pcb.load_stack_manager_model":
             return self.load or {"loaded": True, "symmetric": True, "symmetric_after": True,
@@ -202,7 +202,7 @@ _GAP = [{"profile": "USB", "layer": "Top Layer", "solve": "gap"}]
 def test_a_mode_is_loaded_then_solved(monkeypatch):
     bridge = _Bridge()
     out = _call(monkeypatch, bridge, modes=_GAP)
-    assert bridge.commands() == ["pcb.layer_stack_manager", "pcb.physical_stack",
+    assert bridge.commands() == ["pcb.layer_stack_manager", "pcb.get_physical_stack",
                                  "pcb.load_stack_manager_model", "pcb.compute_impedance"]
     assert bridge.sent[0][1] == {"include_model": "records"}
     load = bridge.sent[2][1]["model"]
@@ -243,7 +243,7 @@ def test_out_of_step_refuses_before_the_load(monkeypatch):
     bridge = _Bridge(board=_STALE)
     out = _call(monkeypatch, bridge, modes=_GAP)
     assert out["ok"] is False and out["out_of_step"]
-    assert bridge.commands() == ["pcb.layer_stack_manager", "pcb.physical_stack"]
+    assert bridge.commands() == ["pcb.layer_stack_manager", "pcb.get_physical_stack"]
 
 
 def test_force_skips_the_comparison_but_still_reads_the_model(monkeypatch):

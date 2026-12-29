@@ -72,7 +72,9 @@ def test_modal_and_partial_tools_are_classified():
 
 def test_readonly_queries_are_not_marked_silent():
     for name in ("pcb_get_nets", "proj_get_bom", "audit_find_via_antennas",
-                 "pcb_calc_impedance"):
+                 "pcb_calc_impedance", "pcb_plane_state", "pcb_plane_connections",
+                 "pcb_via_structures", "pcb_layer_stack_manager", "sch_reference_zones",
+                 "proj_component_models", "proj_multiboard_connections", "proj_multiboard_audit"):
         assert M.interaction_of(name) == M.READONLY, name
 
 

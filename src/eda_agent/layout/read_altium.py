@@ -795,9 +795,11 @@ def _physical_stack(send: Send) -> list[dict]:
         # The read-only name, so a read does not count as a change to the
         # board (board_stamp); an older script knows only the other.
         got = send("pcb.get_physical_stack", {}) or {}
-        if not got.get("layers"):
-            got = send("pcb.physical_stack", {}) or {}
-    except Exception:  # noqa: BLE001 - optional: the board reads without it
+    except Exception as exc:  # noqa: BLE001 - optional: the board reads without it
+        # Only an old bridge needs the write-capable spelling. Never retry
+        # an empty stack, a timeout or a refusal as a possible edit.
+        if getattr(exc, "code", None) != "UNKNOWN_ACTION":
+            return []
         try:
             got = send("pcb.physical_stack", {}) or {}
         except Exception:  # noqa: BLE001
