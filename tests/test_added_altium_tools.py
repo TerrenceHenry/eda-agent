@@ -1348,6 +1348,10 @@ def test_stack_manager_tools_send_and_refuse(monkeypatch):
     def sent(tool, **kwargs):
         return _sent(pcb, "register_pcb_tools", monkeypatch, tool, **kwargs)
 
+    _, s = sent("pcb_physical_stack")
+    assert s == [("pcb.get_physical_stack", {})]
+    _, s = sent("pcb_physical_stack", style=0)
+    assert s == [("pcb.physical_stack", {"style": "0"})]
     _, s = sent("pcb_physical_stack", style=1)
     assert s == [("pcb.physical_stack", {"style": "1"})]
     _, s = sent("pcb_set_dielectric", layer="Dielectric 1", loss_tangent=0.02, stiffener=True)

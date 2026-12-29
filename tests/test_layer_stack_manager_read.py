@@ -206,7 +206,7 @@ def test_the_tool_compares_with_the_board_by_default(monkeypatch):
     mcp = _Mcp()
     pcb_tools.register_pcb_tools(mcp)
     out = asyncio.run(mcp.tools["pcb_layer_stack_manager"]())
-    assert [c for c, _ in bridge.sent] == ["pcb.layer_stack_manager", "pcb.physical_stack"]
+    assert [c for c, _ in bridge.sent] == ["pcb.layer_stack_manager", "pcb.get_physical_stack"]
     assert out["in_step"] is False and out["out_of_step"][0]["field"] == "dielectric_constant"
     bridge.sent.clear()
     out = asyncio.run(mcp.tools["pcb_layer_stack_manager"](compare=False))

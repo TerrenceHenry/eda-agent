@@ -117,7 +117,7 @@ class _Bridge:
                                 "dielectric_constant": 0, "dielectric_type": "none"}
                                for i, n in enumerate(["Top Layer", "Mid-Layer 1",
                                                       "Mid-Layer 2", "Bottom Layer"])]}
-        if command == "pcb.physical_stack":
+        if command == "pcb.get_physical_stack":
             return self.phys
         raise AssertionError(command)
 

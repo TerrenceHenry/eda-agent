@@ -299,6 +299,13 @@ INTERACTION_OVERRIDES = {
     # their properties, drill pairs, spans, profiles, optionally its model)
     # and writes nothing; the pcb_ prefix alone would call it silent.
     "pcb_layer_stack_manager": READONLY,
+    "pcb_plane_state": READONLY,
+    "pcb_plane_connections": READONLY,
+    "pcb_via_structures": READONLY,
+    "sch_reference_zones": READONLY,
+    "proj_component_models": READONLY,
+    "proj_multiboard_connections": READONLY,
+    "proj_multiboard_audit": READONLY,
     # Reads the layer counts, the electrical layers, names looked up and
     # which layers hold anything; writes nothing.
     "pcb_layer_info": READONLY,

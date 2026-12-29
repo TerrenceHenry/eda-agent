@@ -137,7 +137,7 @@ class _Bridge:
         self.sent.append((command, dict(params or {})))
         if command == "pcb.layer_stack_manager":
             return _MANAGER
-        if command == "pcb.physical_stack":
+        if command == "pcb.get_physical_stack":
             return self.board
         return {"success": True}
 

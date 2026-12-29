@@ -201,7 +201,7 @@ class _Bridge:
             if self.loaded:
                 return {"layers": [dict(_MANAGER["layers"][0], thickness_mils=2.8)]}
             return _MANAGER
-        if command == "pcb.physical_stack":
+        if command == "pcb.get_physical_stack":
             return _BOARD
         if command == "pcb.load_stack_manager_model":
             self.loaded = True
