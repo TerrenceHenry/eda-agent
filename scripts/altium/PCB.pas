@@ -7610,29 +7610,34 @@ Var
     VS : IPCB_ViaStructure;
     F : IPCB_ViaStructureFeature;
     BD : IPCB_BackDrilling;
-    I : Integer;
+    I, N : Integer;
     Feats : String;
 Begin
-    Feats := '';
-    VS := Nil;
-    Try VS := Via.ViaStructure; Except VS := Nil; End;
-    If VS <> Nil Then
+    N := ViaStructureOf(Via);
+    Result := ViaStructureFields(N);
+    { No protection API is different from a via with no protection. }
+    If N < 0 Then
+        Result := Result + ',' + JsonRaw('features', 'null')
+    Else
     Begin
-        For I := 0 To VS.FeaturesCount - 1 Do
+        Feats := '';
+        VS := Nil;
+        Try VS := Via.ViaStructure; Except VS := Nil; End;
+        If VS <> Nil Then
         Begin
-            F := VS.GetState_Feature(I);
-            If F = Nil Then Continue;
-            If Feats <> '' Then Feats := Feats + ',';
-            Feats := Feats + JsonObj(JsonInt('type', F.FeatureType) + ','
-                + JsonInt('side', F.Side) + ',' + JsonStr('material', F.Material));
+            For I := 0 To VS.FeaturesCount - 1 Do
+            Begin
+                F := VS.GetState_Feature(I);
+                If F = Nil Then Continue;
+                If Feats <> '' Then Feats := Feats + ',';
+                Feats := Feats + JsonObj(JsonInt('type', F.FeatureType) + ','
+                    + JsonInt('side', F.Side) + ',' + JsonStr('material', F.Material));
+            End;
         End;
+        Result := Result + ',' + JsonRaw('features', '[' + Feats + ']');
     End;
-    { The type with its name (Utils.pas ViaStructureFields). A via with no   }
-    { structure object is type 0, None, as Altium shows it: this read gave   }
-    { -1 for it before, a number no via can be written to.                  }
-    Result := ViaStructureFields(ViaStructureOf(Via));
     BD := Via;
-    Result := Result + ',' + JsonRaw('features', '[' + Feats + ']') + ','
+    Result := Result + ','
         + JsonBool('back_drilled', BD.IsBackdrill) + ','
         + JsonRaw('top_stub_mils', FloatToJsonStr(CoordToMilsF(BD.TopUnusedStub))) + ','
         + JsonRaw('bottom_stub_mils', FloatToJsonStr(CoordToMilsF(BD.BottomUnusedStub))) + ','
@@ -26461,6 +26466,8 @@ Begin
     ProjectPath := '';
     If FromStr = 'true' Then
     Begin
+        Result := ProjectNetColorRefusal(RequestId);
+        If Result <> '' Then Exit;
         Workspace := GetWorkspace;
         If Workspace <> Nil Then Project := Workspace.DM_FocusedProject;
         If Project = Nil Then

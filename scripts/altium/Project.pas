@@ -6983,6 +6983,8 @@ Begin
     If ProjectPath <> '' Then Project := FindProjectByPath(Workspace, ProjectPath)
     Else Project := Workspace.DM_FocusedProject;
     If Project = Nil Then Begin Result := BuildErrorResponse(RequestId, 'NO_PROJECT', 'No project found'); Exit; End;
+    Result := ProjectNetColorRefusal(RequestId);
+    If Result <> '' Then Exit;
     Before := Project.DM_GetNetColorByName(NetName);
     If Wanted >= 0 Then
     Begin
